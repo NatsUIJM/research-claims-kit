@@ -20,6 +20,9 @@
   uv run tools/claims.py jobs                   # 作业状态：本地运行记录 + 远端状态
   uv run tools/claims.py wait q3_train          # 等作业结束（后台运行）
 
+跨仓库：depends_on 可写 `id: 别名:C-012` 加 `commit: 上游提交号`，别名在 claims/_links.yaml 的 upstreams 登记；
+check、状态、stale、show、index 都会读上游仓库；impact 会沿 downstreams 找别的仓库里的下游。
+
 工具只列出事实：不修改任何结论文件。结论的「已支撑 / 待验证」由工具按证据与依赖算，不手写。
 """
 from __future__ import annotations
@@ -69,6 +72,8 @@ STRENGTH_ZH = ("显著", "全部", "所有", "一定", "必然", "证明", "最�
 
 ID_RE = re.compile(r"^[CA]-\d{3,}$")
 TAG_RE = re.compile(r"(?<![A-Za-z0-9-])[CA]-\d{3,}(?!\d)")
+EXT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*):([CA]-\d{3,})$")  # 别的仓库的结论：别名:C-012
+LINKS_FILE = "claims/_links.yaml"  # 跨仓库桥接：upstreams（本仓库依赖谁）、downstreams（谁依赖本仓库），别名 → 路径
 STATUSES = ("proposed", "supported", "retracted", "superseded")  # 前两个是旧写法：读入时忽略，状态由工具算
 INACTIVE = ("retracted", "superseded")
 STATUS_CN = {"proposed": "待验证", "supported": "已支撑", "retracted": "已撤回", "superseded": "已被替代",
@@ -256,6 +261,222 @@ def find_cycles(claims: dict[str, Claim]) -> list[list[str]]:
     return cycles
 
 
+def load_links(root: Path) -> tuple[dict[str, Path], dict[str, Path], list[str]]:
+    """读 claims/_links.yaml：upstreams 与 downstreams 两个表，别名 → 路径（相对本仓库根）。"""
+    f = root / LINKS_FILE
+    if not f.exists():
+        return {}, {}, []
+    try:
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        return {}, {}, [f"{LINKS_FILE} 解析失败：{e}"]
+    if not isinstance(data, dict):
+        return {}, {}, [f"{LINKS_FILE} 必须是键值对，含 upstreams / downstreams"]
+    out: list[dict[str, Path]] = []
+    errs: list[str] = []
+    for key in ("upstreams", "downstreams"):
+        table = data.get(key) or {}
+        if not isinstance(table, dict):
+            errs.append(f"{LINKS_FILE} 的 {key} 必须是「别名: 路径」表")
+            table = {}
+        bad = [str(k) for k in table if ":" in str(k) or not str(k).strip()]
+        errs += [f"{LINKS_FILE} 的别名「{k}」不能为空或含冒号" for k in bad]
+        out.append({str(k): (root / str(v)).resolve() for k, v in table.items() if str(k) not in bad})
+    return out[0], out[1], errs
+
+
+def head_meta(text: str) -> dict | None:
+    m = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", text, re.S)
+    if not m:
+        return None
+    try:
+        meta = yaml.safe_load(m.group(1)) or {}
+    except yaml.YAMLError:
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+class Bridge:
+    """跨仓库桥接。depends_on 里写 `id: 别名:C-012` 与 `commit: 上游提交号`；别名在 claims/_links.yaml 的
+    upstreams 里登记。这条依赖成立的条件：上游那条结论在锁定提交里存在、之后没改过（YAML 头逐字段相同，
+    含未提交的改动）、当前未撤回或被替代、按上游自己的证据与依赖算是已支撑（前提只要求未撤回）。
+    impact 时沿 downstreams 登记的仓库找引用了本仓库结论的下游。"""
+
+    def __init__(self, root: Path, claims: dict[str, Claim] | None = None, with_stale: bool = False,
+                 registry: dict | None = None):
+        self.root = root.resolve()
+        self.errors: list[str] = []
+        self.claims = claims if claims is not None else load_claims(self.root, self.errors)
+        self.up, self.down, errs = load_links(self.root)
+        self.errors += errs
+        self.with_stale = with_stale
+        self.reg = registry if registry is not None else {"repos": {}, "visiting": set()}
+        self.reg["repos"].setdefault(self.root, self)
+        self._status: Status | None = None
+        self._meta: dict[tuple[str, str], dict | str] = {}
+
+    def repo(self, path: Path) -> "Bridge":
+        r = self.reg["repos"].get(path)
+        return r if r is not None else Bridge(path, None, self.with_stale, self.reg)
+
+    def status(self) -> "Status":
+        if self._status is None:
+            found = stale(self.root, self.claims) if self.with_stale else None  # 上游改动由 ext 自己判断
+            self._status = Status(self.claims, found, self.ext)
+        return self._status
+
+    def meta_at(self, pin: str, cid: str) -> dict | str:
+        """锁定提交里那条结论的 YAML 头；出错时返回原因文字。"""
+        key = (pin, cid)
+        if key not in self._meta:
+            if git(self.root, "cat-file", "-e", f"{pin}^{{commit}}").returncode != 0:
+                self._meta[key] = f"上游 {self.root.name} 里没有提交 {pin}"
+            else:
+                r = git(self.root, "show", f"{pin}:{CLAIMS_DIR}/{cid}.md")
+                meta = head_meta(r.stdout) if r.returncode == 0 else None
+                self._meta[key] = meta if meta is not None else f"上游提交 {pin[:8]} 里没有可读的 {cid}"
+        return self._meta[key]
+
+    def resolve(self, dep: dict) -> tuple["Bridge | None", str, str, str, str]:
+        """(上游仓库, 别名:编号, 编号, 锁定提交, 问题)；没有问题时最后一项为空。"""
+        name = str(dep["id"])
+        alias, cid = EXT_RE.match(name).groups()
+        raw = dep.get("commit")
+        pin = raw.strip() if isinstance(raw, str) else ""
+        path = self.up.get(alias)
+        if path is None:
+            return None, name, cid, pin, f"上游别名 {alias} 没有在 {LINKS_FILE} 的 upstreams 里登记"
+        if not path.is_dir() or git(path, "rev-parse", "--git-dir").returncode != 0:
+            return None, name, cid, pin, f"上游 {alias}（{path}）不存在或不是 git 仓库"
+        if raw not in (None, "") and not isinstance(raw, str):
+            return None, name, cid, pin, f"{name} 的 commit 要加引号写成字符串（YAML 会把纯数字或 1e5 形式的提交号读成数字）"
+        if not pin:
+            return None, name, cid, pin, f"{name} 没写 commit（锁定的上游提交）"
+        return self.repo(path), name, cid, pin, ""
+
+    def ext(self, dep: dict, seen: frozenset = frozenset()) -> tuple[bool, str]:
+        up, name, cid, pin, err = self.resolve(dep)
+        if err:
+            return False, err
+        old = up.meta_at(pin, cid)
+        if isinstance(old, str):
+            return False, old
+        cur = up.claims.get(cid)
+        if cur is None:
+            return False, f"{name} 在上游当前版本中已不存在"
+        if not cur.active:
+            return False, f"{name} 在上游{STATUS_CN[cur.status]}"
+        if cur.meta != old:
+            return False, f"{name} 在锁定提交 {pin[:8]} 之后改过"
+        key = (up.root, cid)
+        if key in self.reg["visiting"]:
+            return False, f"{name} 跨仓库依赖成环"
+        self.reg["visiting"].add(key)
+        try:
+            st, why = up.status().get(cid)
+        finally:
+            self.reg["visiting"].discard(key)
+        return (True, "") if st in ("supported", "premise") else (False, f"{name} 在上游未支撑（{why}）")
+
+    def ext_deps(self):
+        for c in sorted(self.claims.values(), key=lambda c: c.id):
+            for d in c.deps:
+                if EXT_RE.match(str(d["id"])):
+                    yield c, d
+
+    def ext_stale(self) -> list[str]:
+        """锁定提交之后上游结论改过的依赖（含上游未提交的改动）。"""
+        found = []
+        for c, d in self.ext_deps():
+            if not c.active:
+                continue
+            up, name, cid, pin, err = self.resolve(d)
+            if err:
+                continue
+            old, cur = up.meta_at(pin, cid), up.claims.get(cid)
+            if isinstance(old, dict) and cur is not None and cur.meta != old:
+                head = git(up.root, "rev-parse", "--short=8", "HEAD").stdout.strip()
+                dirty = git(up.root, "status", "--porcelain", "--", f"{CLAIMS_DIR}/{cid}.md").stdout.strip()
+                where = "上游有未提交的改动" if dirty else f"上游当前提交 {head}"
+                found.append(f"{c.id} 依赖的 {name} 在锁定提交 {pin[:8]} 之后改过（{where}）：核对后更新 commit")
+        return found
+
+    def check(self, errors: list[str], warnings: list[str]) -> None:
+        errors += self.errors
+        for alias, path in sorted(self.down.items()):
+            if not path.is_dir():
+                warnings.append(f"{LINKS_FILE} 登记的下游 {alias}（{path}）不存在，impact 时会跳过")
+        for c, d in self.ext_deps():
+            up, name, cid, pin, err = self.resolve(d)
+            if err:
+                errors.append(f"{c.id}: {err}")
+                continue
+            old = up.meta_at(pin, cid)
+            if isinstance(old, str):
+                errors.append(f"{c.id}: {old}")
+                continue
+            cur = up.claims.get(cid)
+            if cur is None:
+                warnings.append(f"{c.id} 依赖的 {name} 在上游当前版本中已不存在，这条依赖需要复核")
+            elif c.active and not cur.active:
+                warnings.append(f"{c.id} 依赖的 {name} 在上游{STATUS_CN[cur.status]}，这条依赖需要复核")
+
+    def describe(self, dep: dict) -> str:
+        ok, why = self.ext(dep)
+        pin = str(dep.get("commit") or "")[:8]
+        return f"上游已支撑，锁定 {pin}" if ok else f"上游不成立：{why}"
+
+    def impact_down(self, affected: set[str], visited: frozenset | None = None) -> list[str]:
+        """沿 downstreams 找引用了 affected 中任一结论的下游仓库结论，再在下游仓库内沿 depends_on 反向走。"""
+        visited = (visited or frozenset()) | {self.root}
+        out: list[str] = []
+        for alias, path in sorted(self.down.items()):
+            if path in visited:
+                continue
+            if not path.is_dir():
+                out += [f"## 下游仓库 {alias}", "", f"路径 {path} 不存在，未检查。", ""]
+                continue
+            dn = self.repo(path)
+            names = {a for a, p in dn.up.items() if p == self.root}
+            out += [f"## 下游仓库 {alias}（{path}）", ""]
+            if not names:
+                out += [f"它的 {LINKS_FILE} 没有把本仓库登记为上游，未检查。", ""]
+                continue
+            route: dict[str, list[str]] = {}
+            reason: dict[str, str] = {}
+            queue: deque[str] = deque()
+            for c in sorted(dn.claims.values(), key=lambda c: c.id):
+                for d in c.deps:
+                    m = EXT_RE.match(str(d["id"]))
+                    if m and m.group(1) in names and m.group(2) in affected and c.id not in route:
+                        route[c.id] = [str(d["id"]), c.id]
+                        reason[c.id] = " ".join(str(d.get("why") or "").split())
+                        queue.append(c.id)
+            rev: dict[str, list[tuple[str, str]]] = {}
+            for c in dn.claims.values():
+                for d in c.deps:
+                    rev.setdefault(str(d["id"]), []).append((c.id, " ".join(str(d.get("why") or "").split())))
+            while queue:
+                n = queue.popleft()
+                for child, why in sorted(rev.get(n, [])):
+                    if child not in route:
+                        route[child] = route[n] + [child]
+                        reason[child] = why
+                        queue.append(child)
+            if not route:
+                out += ["没有结论引用本仓库的这些结论。", ""]
+                continue
+            for x in sorted(route, key=lambda x: (len(route[x]), x)):
+                c = dn.claims[x]
+                out += [f"- {x}：{c.statement}",
+                        f"  - 路径：{' → '.join(reversed(route[x]))}",
+                        f"  - 依赖 {route[x][-2]} 的理由：{reason[x] or '未写'}",
+                        f"  - 适用范围：{c.meta.get('scope') or '未写'}"]
+            out.append("")
+            out += dn.impact_down(set(route), visited)
+        return out
+
+
 def check(root: Path, claims: dict[str, Claim], tags: dict[str, list[str]],
           stages: set[str] | None, errors: list[str], warnings: list[str]) -> None:
     succ = successors(claims)
@@ -272,7 +493,11 @@ def check(root: Path, claims: dict[str, Claim], tags: dict[str, list[str]],
             did = str(d["id"])
             if not str(d.get("why") or "").strip():
                 errors.append(f"{c.id} → {did}: 依赖缺少 why")
-            if did == c.id:
+            if EXT_RE.match(did):
+                continue  # 别的仓库的结论：由 Bridge.check 检查
+            if ":" in did:
+                errors.append(f"{c.id}: 依赖「{did}」格式不对，别的仓库的结论写成 别名:C-012")
+            elif did == c.id:
                 errors.append(f"{c.id}: 依赖了自己")
             elif did not in claims:
                 errors.append(f"{c.id}: 依赖的 {did} 不存在")
@@ -428,34 +653,48 @@ def stale(root: Path, claims: dict[str, Claim]) -> list[str]:
     return found
 
 
-def compute_status(claims: dict[str, Claim], found: list[str] | None) -> None:
+class Status:
     """结论的 proposed / supported 由工具算，不手写：有证据或依赖、证据未过期（found 为 None 时不看）、
-    依赖都已支撑（前提只要求未撤回）才算已支撑。A- 前提记为「前提」。"""
-    stale_ids = None if found is None else {m.group() for x in found if (m := re.match(r"[CA]-\d{3,}", x))}
-    memo: dict[str, tuple[str, str]] = {}
+    依赖都已支撑（前提只要求未撤回）才算已支撑。A- 前提记为「前提」。别的仓库的依赖交给 ext（Bridge.ext）判断。
+    按需逐条计算，跨仓库时只算用到的那几条。"""
 
-    def go(cid: str, seen: frozenset) -> tuple[str, str]:
-        if cid in memo:
-            return memo[cid]
-        c = claims[cid]
+    def __init__(self, claims: dict[str, Claim], found: list[str] | None, ext=None):
+        self.claims, self.ext, self.memo = claims, ext, {}
+        self.stale_ids = None if found is None else {m.group() for x in found if (m := re.match(r"[CA]-\d{3,}", x))}
+
+    def get(self, cid: str, seen: frozenset = frozenset()) -> tuple[str, str]:
+        if cid in self.memo:
+            return self.memo[cid]
+        c = self.claims[cid]
         if not c.active:
             r = (c.status, "")
         elif cid.startswith("A-"):
             r = ("premise", "")
         elif not c.evidence and not c.deps:
             r = ("proposed", "没有证据也没有依赖")
-        elif stale_ids is not None and cid in stale_ids:
+        elif self.stale_ids is not None and cid in self.stale_ids:
             r = ("proposed", "证据过期或数值已变（见 stale）")
         else:
-            bad = [d for d in (str(x["id"]) for x in c.deps)
-                   if d not in claims or d in seen or go(d, seen | {cid})[0] not in ("supported", "premise")]
-            r = ("proposed", f"依赖的 {'、'.join(bad)} 未支撑") if bad else ("supported", "")
-        memo[cid] = r
+            bad, other = [], []
+            for x in c.deps:
+                d = str(x["id"])
+                if EXT_RE.match(d):
+                    ok, why = self.ext(x, seen) if self.ext else (False, f"{d} 的上游未读取")
+                    if not ok:
+                        other.append(why)
+                elif d not in self.claims or d in seen or self.get(d, seen | {cid})[0] not in ("supported", "premise"):
+                    bad.append(d)
+            parts = ([f"依赖的 {'、'.join(bad)} 未支撑"] if bad else []) + other
+            r = ("proposed", "；".join(parts)) if parts else ("supported", "")
+        self.memo[cid] = r
         c.computed = r
         return r
 
+
+def compute_status(claims: dict[str, Claim], found: list[str] | None, ext=None) -> None:
+    s = Status(claims, found, ext)
     for cid in sorted(claims):
-        go(cid, frozenset())
+        s.get(cid)
 
 
 def runinfo(root: Path, stage: str, out: str) -> int:
@@ -818,6 +1057,26 @@ def index_head(root: Path, claims: dict[str, Claim], errors: list[str], warnings
     return "\n".join(lines) + "\n"
 
 
+def dep_label(d: dict) -> str:
+    """索引里的依赖写法：别的仓库的结论带上锁定提交。"""
+    return f"{d['id']}@{str(d.get('commit') or '?')[:8]}" if EXT_RE.match(str(d["id"])) else str(d["id"])
+
+
+def local_down(claims: dict[str, Claim], seed: str) -> set[str]:
+    """seed 与本仓库内沿 depends_on 反向能到的全部结论。"""
+    rev: dict[str, list[str]] = {}
+    for c in claims.values():
+        for d in c.deps:
+            rev.setdefault(str(d["id"]), []).append(c.id)
+    seen, queue = {seed}, deque([seed])
+    while queue:
+        for child in rev.get(queue.popleft(), []):
+            if child not in seen:
+                seen.add(child)
+                queue.append(child)
+    return seen
+
+
 def index(claims: dict[str, Claim], tags: dict[str, list[str]]) -> str:
     """RESEARCH_ALL.md：全表。论文位置记到节，不记行号。"""
     succ = successors(claims)
@@ -835,7 +1094,7 @@ def index(claims: dict[str, Claim], tags: dict[str, list[str]]) -> str:
         for c in rows:
             lines.append("| " + " | ".join([
                 c.id, c.label, cell(c.statement),
-                ", ".join(str(d["id"]) for d in c.deps) or "—",
+                ", ".join(dep_label(d) for d in c.deps) or "—",
                 ", ".join(sorted(c.stages())) or "—",
                 cell("、".join(anchors(c, tags))) or "—"]) + " |")
     gone = [f"{c.id}→{succ[c.id]}" if c.id in succ else c.id for c in ordered if not c.active]
@@ -843,7 +1102,7 @@ def index(claims: dict[str, Claim], tags: dict[str, list[str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def show(claims: dict[str, Claim], tags: dict[str, list[str]], cid: str) -> list[str]:
+def show(claims: dict[str, Claim], tags: dict[str, list[str]], cid: str, br: "Bridge | None" = None) -> list[str]:
     """一条结论的全部信息：状态与原因、陈述、依赖及其状态、证据、直接下游、论文位置（现查行号）、正文。"""
     c, succ = claims[cid], successors(claims)
     why = f"：{c.computed[1]}" if c.computed and c.computed[1] else ""
@@ -855,7 +1114,8 @@ def show(claims: dict[str, Claim], tags: dict[str, list[str]], cid: str) -> list
     out.append("- 依赖：" + ("无" if not c.deps else ""))
     for d in c.deps:
         dc = claims.get(str(d["id"]))
-        out.append(f"  - {d['id']}（{dc.label if dc else '不存在'}）：{' '.join(str(d.get('why') or '').split()) or '未写理由'}")
+        label = (br.describe(d) if br else "别的仓库") if EXT_RE.match(str(d["id"])) else (dc.label if dc else "不存在")
+        out.append(f"  - {d['id']}（{label}）：{' '.join(str(d.get('why') or '').split()) or '未写理由'}")
     out.append("- 证据：" + ("无" if not c.evidence else ""))
     for e in c.evidence:
         out.append(f"  - {e['stage']}：{e.get('metric') or '（无指标）'} = {e.get('value')}")
@@ -1021,7 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check", help="检查格式、引用和依赖环")
     sub.add_parser("impact", help="列出依赖某个结论的全部下游结论").add_argument("id")
-    sub.add_parser("stale", help="列出证据过期或数值已变的结论")
+    sub.add_parser("stale", help="列出证据过期、数值已变或上游结论已改的结论")
     p = sub.add_parser("runinfo", help="远端作业开始时写运行记录")
     p.add_argument("stage")
     p.add_argument("--out", required=True)
@@ -1076,25 +1336,31 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     claims = load_claims(root, errors)
     tags = paper_tags(root)
+    br = Bridge(root, claims, with_stale=a.cmd in ("show", "ls", "index") and not getattr(a, "no_stale", False))
     if a.cmd in ("impact", "stale") and errors:
         print("注意：以下文件读取失败，结果可能不全：\n" + "\n".join(errors), file=sys.stderr)
     if a.cmd in ("show", "impact") and a.id not in claims:
         print(f"找不到 {a.id}", file=sys.stderr)
         return 1
     if a.cmd == "impact":  # 不查过期：状态只看证据与依赖是否齐
-        compute_status(claims, None)
-        print("\n".join(impact(claims, tags, a.id)))
+        compute_status(claims, None, br.ext)
+        out = impact(claims, tags, a.id)
+        far = br.impact_down(local_down(claims, a.id))
+        if far:
+            out += ["", "# 其他仓库的下游（沿 claims/_links.yaml 的 downstreams）", ""] + far
+        print("\n".join(out))
         return 0
     if a.cmd == "stale":
-        found = stale(root, claims)
-        print("\n".join(found) if found else "所有证据都是最新的，数值与论文快照一致。")
+        found = stale(root, claims) + br.ext_stale()
+        print("\n".join(found) if found else "所有证据都是最新的，数值与论文快照一致，上游结论未变。")
         return 1 if found else 0
     if a.cmd in ("show", "ls"):
-        compute_status(claims, None if a.no_stale else stale(root, claims))
-        rows = show(claims, tags, a.id) if a.cmd == "show" else ls(claims, a.status, a.kind, a.stage, a.text)
+        compute_status(claims, None if a.no_stale else stale(root, claims), br.ext)
+        rows = show(claims, tags, a.id, br) if a.cmd == "show" else ls(claims, a.status, a.kind, a.stage, a.text)
         print("\n".join(rows) if rows else "没有符合条件的结论")
         return 0
     check(root, claims, tags, dvc_stages(root, errors), errors, warnings)
+    br.check(errors, warnings)
     if a.cmd == "check":
         for x in errors:
             print(f"错误：{x}")
@@ -1103,7 +1369,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"共 {len(claims)} 条；错误 {len(errors)} 个，警告 {len(warnings)} 个")
         return 1 if errors else 0
     found = None if a.no_stale else stale(root, claims)
-    compute_status(claims, found)
+    compute_status(claims, found, br.ext)
+    if found is not None:
+        found += br.ext_stale()
     (root / INDEX_FILE).write_text(index_head(root, claims, errors, warnings, found), encoding="utf-8")
     (root / INDEX_ALL_FILE).write_text(index(claims, paper_sections(root)), encoding="utf-8")
     pending = sum(1 for c in claims.values() if c.computed and c.computed[0] == "proposed")

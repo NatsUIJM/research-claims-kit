@@ -423,3 +423,138 @@ def test_jobs_and_wait_read_local_and_remote_status(repo, tmp_path):
     assert run_env(repo, w + ["exp14"], **env).returncode == 1
     r = run_env(repo, w + ["exp14"], CLAIMS_JOBS_CMD="exit 3")
     assert r.returncode == 2 and "读取远端状态失败" in r.stdout, r.stdout  # 读失败要说出来，不能静默
+
+
+# ---- 跨仓库桥接：上游仓库 up 被下游仓库 down 引用 ----
+
+def mini_repo(path: Path, links: str | None = None) -> Path:
+    (path / "tools").mkdir(parents=True)
+    shutil.copy(SCRIPT, path / "tools" / "claims.py")
+    sh(["git", "init", "-q"], path)
+    sh(["git", "config", "user.email", "t@t"], path)
+    sh(["git", "config", "user.name", "t"], path)
+    if links:
+        write(path / "claims/_links.yaml", links)
+    return path
+
+
+def commit_all(r: Path, msg: str = "c") -> str:
+    sh(["git", "add", "-A"], r)
+    sh(["git", "commit", "-qm", msg], r)
+    return sh(["git", "rev-parse", "HEAD"], r).stdout.strip()
+
+
+def ext_claim(repo: Path, cid: str, ref: str, pin: str):
+    write(repo / "claims" / f"{cid}.md",
+          f"---\nid: {cid}\nstatement: {cid} 引用 {ref}\nscope: 项目层\n"
+          f"depends_on:\n  - id: {ref}\n    commit: \"{pin}\"\n    why: 桥接上游结论\nevidence: []\n---\n理由。\n")
+
+
+@pytest.fixture
+def pair(tmp_path):
+    up = mini_repo(tmp_path / "up", "downstreams:\n  proj: ../down\n")
+    claim(up, "A-001")
+    claim(up, "C-001", deps=["A-001"])
+    claim(up, "C-002", deps=["C-001"])
+    claim(up, "C-003")  # 没有证据也没有依赖：上游待验证
+    pin = commit_all(up)
+    down = mini_repo(tmp_path / "down", "upstreams:\n  p31a: ../up\n")
+    ext_claim(down, "C-010", "p31a:C-001", pin)
+    claim(down, "C-011", deps=["C-010"])
+    ext_claim(down, "C-012", "p31a:C-002", pin)
+    ext_claim(down, "C-013", "p31a:C-003", pin)
+    commit_all(down)
+    return up, down, pin
+
+
+def test_bridge_pinned_upstream_supports(pair):
+    up, down, pin = pair
+    r = claims(down, "check")
+    assert r.returncode == 0 and "错误 0 个，警告 0 个" in r.stdout, r.stdout
+    out = claims(down, "show", "C-010").stdout
+    assert "# C-010（已支撑）" in out and f"p31a:C-001（上游已支撑，锁定 {pin[:8]}）" in out, out
+    assert "# C-011（已支撑）" in claims(down, "show", "C-011").stdout
+    assert "# C-013（待验证：p31a:C-003 在上游未支撑（没有证据也没有依赖））" in claims(down, "show", "C-013").stdout
+    assert claims(down, "stale").returncode == 0
+    assert claims(down, "index").returncode == 0
+    assert f"p31a:C-001@{pin[:8]}" in (down / "RESEARCH_ALL.md").read_text(encoding="utf-8")
+
+
+def test_bridge_upstream_change_after_pin(pair):
+    up, down, pin = pair
+    edit(up / "claims/C-001.md", "statement: C-001 的陈述", "statement: C-001 的陈述（范围收窄）")
+    r = claims(down, "stale")  # 上游未提交的改动也算
+    assert r.returncode == 1 and "C-010 依赖的 p31a:C-001 在锁定提交" in r.stdout and "未提交" in r.stdout, r.stdout
+    assert "C-012" not in r.stdout  # C-002 本身没改；它在上游是否仍成立由状态计算传导
+    out = claims(down, "show", "C-010", "--no-stale").stdout
+    assert f"# C-010（待验证：p31a:C-001 在锁定提交 {pin[:8]} 之后改过）" in out, out
+    assert "# C-011（待验证：依赖的 C-010 未支撑）" in claims(down, "show", "C-011", "--no-stale").stdout
+    new = commit_all(up, "收窄 C-001")
+    r = claims(down, "stale")
+    assert r.returncode == 1 and f"上游当前提交 {new[:8]}" in r.stdout, r.stdout
+    edit(down / "claims/C-010.md", f'commit: "{pin}"', f'commit: "{new}"')  # 人核对后重新锁定
+    assert claims(down, "stale").returncode == 0
+    assert "# C-010（已支撑）" in claims(down, "show", "C-010").stdout
+
+
+def test_bridge_upstream_retracted(pair):
+    up, down, pin = pair
+    set_status(up, "C-001", "retracted")
+    new = commit_all(up, "撤回 C-001")
+    r = claims(down, "check")
+    assert r.returncode == 0 and "C-010 依赖的 p31a:C-001 在上游已撤回，这条依赖需要复核" in r.stdout, r.stdout
+    edit(down / "claims/C-010.md", f'commit: "{pin}"', f'commit: "{new}"')  # 锁到撤回之后也不成立
+    assert "# C-010（待验证：p31a:C-001 在上游已撤回）" in claims(down, "show", "C-010").stdout
+    # 上游 C-002 依赖已撤回的 C-001，于是在上游未支撑，传到下游 C-012
+    out = claims(down, "show", "C-012").stdout
+    assert "# C-012（待验证：p31a:C-002 在上游未支撑（依赖的 C-001 未支撑））" in out, out
+
+
+def test_bridge_impact_crosses_repos_and_changes_nothing(pair):
+    up, down, pin = pair
+    before = digest(up / "claims") + digest(down / "claims")
+    r = claims(up, "impact", "C-001")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout
+    assert "# 其他仓库的下游" in out and "## 下游仓库 proj" in out, out
+    assert "- C-010：" in out and "路径：C-010 → p31a:C-001" in out, out
+    assert "- C-011：" in out and "路径：C-011 → C-010 → p31a:C-001" in out, out
+    assert "- C-012：" in out and "路径：C-012 → p31a:C-002" in out, out  # 经上游本地下游 C-002 传到下游仓库
+    assert "C-013" not in out
+    assert digest(up / "claims") + digest(down / "claims") == before
+
+
+def test_bridge_check_reports_bad_links(pair, tmp_path):
+    up, down, pin = pair
+    ext_claim(down, "C-020", "nope:C-001", pin)
+    write(down / "claims/C-021.md", "---\nid: C-021\nstatement: 无 commit\ndepends_on:\n  - id: p31a:C-001\n"
+                                    "    why: 漏写 commit\nevidence: []\n---\n")
+    ext_claim(down, "C-022", "p31a:C-001", "0" * 40)
+    ext_claim(down, "C-023", "p31a:C-099", pin)
+    write(down / "claims/C-025.md", "---\nid: C-025\nstatement: 提交号没加引号\ndepends_on:\n  - id: p31a:C-001\n"
+                                    "    commit: 1234567\n    why: 纯数字\nevidence: []\n---\n")
+    write(down / "claims/C-024.md", "---\nid: C-024\nstatement: 格式错\ndepends_on:\n  - id: p31a-C-001x:y\n"
+                                    "    why: 格式错\nevidence: []\n---\n")
+    edit(up / "claims/_links.yaml", "../down", "../nowhere")
+    r = claims(down, "check")
+    assert r.returncode == 1, r.stdout
+    for msg in ("C-020: 上游别名 nope 没有在 claims/_links.yaml 的 upstreams 里登记",
+                "C-021: p31a:C-001 没写 commit", f"C-022: 上游 up 里没有提交 {'0' * 40}",
+                f"C-023: 上游提交 {pin[:8]} 里没有可读的 C-099", "C-024: 依赖「p31a-C-001x:y」格式不对",
+                "C-025: p31a:C-001 的 commit 要加引号"):
+        assert msg in r.stdout, (msg, r.stdout)
+    r = claims(up, "check")
+    assert "登记的下游 proj" in r.stdout and "不存在" in r.stdout, r.stdout
+
+
+def test_bridge_mutual_repos_without_claim_cycle(pair):
+    up, down, pin = pair
+    pin_down = sh(["git", "rev-parse", "HEAD"], down).stdout.strip()
+    write(up / "claims/_links.yaml", "upstreams:\n  proj: ../down\ndownstreams:\n  proj: ../down\n")
+    ext_claim(up, "C-004", "proj:C-010", pin_down)  # 上游也引用下游的另一条结论：仓库互相引用，结论不成环
+    commit_all(up)
+    assert "# C-004（已支撑）" in claims(up, "show", "C-004").stdout
+    assert "# C-010（已支撑）" in claims(down, "show", "C-010").stdout
+    assert claims(up, "check").returncode == 0 and claims(down, "check").returncode == 0
+    r = claims(up, "impact", "C-001")  # 两个仓库互相登记，impact 照常结束
+    assert r.returncode == 0 and "- C-010：" in r.stdout, r.stdout
