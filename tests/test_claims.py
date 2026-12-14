@@ -1,7 +1,7 @@
 """端到端测试：在临时目录建一个 git + DVC 小仓库，逐个检查 claims.py 的命令。
 
 运行（在工具包根目录）：
-  uv run --with pytest --with pyyaml --with "dvc==3.67.1" pytest -q tests/
+  PYTHONDONTWRITEBYTECODE=1 uv run -p 3.13 --with pytest --with pyyaml --with "dvc==3.67.1" pytest -q -p no:cacheprovider tests/
 """
 import hashlib
 import importlib.util
@@ -75,14 +75,16 @@ def digest(folder: Path) -> str:
     return h.hexdigest()
 
 
-@pytest.fixture
-def repo(tmp_path):
-    r = tmp_path / "paper-repo"
+@pytest.fixture(scope="session")
+def _base_repo(tmp_path_factory):
+    """会话级基准仓库模板（只跑一次 dvc init / stage add / repro，测试时快速拷贝隔离）。"""
+    r = tmp_path_factory.mktemp("base") / "paper-repo"
     (r / "tools").mkdir(parents=True)
     shutil.copy(SCRIPT, r / "tools" / "claims.py")
     sh(["git", "init", "-q"], r)
     sh(["git", "config", "user.email", "t@t"], r)
     sh(["git", "config", "user.name", "t"], r)
+    sh(["git", "config", "core.fsmonitor", "false"], r)
     sh(DVC + ["init", "-q"], r)
     write(r / "code/prep.py", PREP)
     write(r / "code/exp.py", EXP)
@@ -99,6 +101,13 @@ def repo(tmp_path):
     write(r / "paper/main.tex", PAPER)
     sh(["git", "add", "-A"], r)
     sh(["git", "commit", "-qm", "init"], r)
+    return r
+
+
+@pytest.fixture
+def repo(tmp_path, _base_repo):
+    r = tmp_path / "paper-repo"
+    shutil.copytree(_base_repo, r, ignore=shutil.ignore_patterns("tmp", "fsmonitor--daemon.ipc"))
     return r
 
 
@@ -405,7 +414,9 @@ def test_hook_blocks_errors_and_stale_index(repo):
 
 def test_jobs_and_wait_read_local_and_remote_status(repo, tmp_path):
     assert claims(repo, "runinfo", "exp14", "--out", "results/exp14/run.json").returncode == 0
-    write(repo / "work/probe/run.json", json.dumps({"stage": "probe", "commit": "abc"}))
+    write(repo / "work/probe/run.json", json.dumps({
+        "schema": "claims-kit-runinfo/v1", "stage": "probe", "commit": "abc", "dirty": False,
+    }))
     write(repo / "work/probe/status.json", json.dumps({"state": "done", "progress": {"done": 3, "total": 3}}))
     feed = tmp_path / "feed.jsonl"
     write(feed, json.dumps({"task_id": "exp14-1c95bdf", "state": "working", "leased_until": 1795593106}) + "\n"
@@ -558,3 +569,720 @@ def test_bridge_mutual_repos_without_claim_cycle(pair):
     assert claims(up, "check").returncode == 0 and claims(down, "check").returncode == 0
     r = claims(up, "impact", "C-001")  # 两个仓库互相登记，impact 照常结束
     assert r.returncode == 0 and "- C-010：" in r.stdout, r.stdout
+
+
+# ============================================================================
+# P0 & P1 回归测试（P0-1 .. P0-7, P1-1 .. P1-6）
+# ============================================================================
+
+
+def test_p0_1_describe_changes_hashseed_deterministic_and_compact_vs_verbose():
+    """P0-1: describe_changes() 跨 PYTHONHASHSEED 完全一致，且紧凑截断与 --verbose 展开符合约定。"""
+    sample = {
+        "z_stage": [
+            {"changed deps": {f"code/f{i}.py": "modified" for i in range(6)}},
+            {"changed outs": {"results/z/b.json": "modified", "results/z/a.json": "deleted"}},
+            "changed command",
+        ],
+        "a_stage": [{"changed deps": {"params.yaml": {"k2": "modified", "k1": "new", "k3": "deleted", "k4": "modified"}}}],
+        "b_stage": ["always changed"],
+        "c_stage": [{"changed outs": {"results/c/out.bin": "not in cache"}}],
+        "d_stage": [{"changed deps": {"code/d.py": "modified"}}],
+    }
+    code = (
+        f"import importlib.util, json; "
+        f"spec = importlib.util.spec_from_file_location('claims', {str(SCRIPT)!r}); "
+        f"m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+        f"data = json.loads({json.dumps(sample)!r}); "
+        f"print(m.describe_changes(data, verbose=False)); "
+        f"print('---'); "
+        f"print(m.describe_changes(data, verbose=True))"
+    )
+    r1 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                        env={**os.environ, "PYTHONHASHSEED": "1"})
+    r2 = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                        env={**os.environ, "PYTHONHASHSEED": "99999"})
+    assert r1.returncode == 0 and r2.returncode == 0, r1.stderr + r2.stderr
+    assert r1.stdout == r2.stdout
+    compact, verbose = r1.stdout.strip().split("\n---\n")
+    assert len(compact) <= claims_mod.STALE_LINE_CAP
+    assert "…共 4 项" in compact and "…共 5 个 stage" in compact, compact
+    assert "z_stage" in verbose and "d_stage" in verbose and "code/f5.py modified" in verbose
+    assert len(verbose) > claims_mod.STALE_LINE_CAP
+    # 超长路径触发 200 字符硬上限截断（以省略号结尾），verbose 则完整保留
+    long_changed = {
+        "long_stage": [{"changed deps": {f"very/deeply/nested/module_dir_{i}/component_implementation_file_{i}.py": "modified" for i in range(3)}}],
+        "long_stage_2": [{"changed outs": {f"results/very/deeply/nested/output_bundle_{i}/artifact_metrics.json": "modified" for i in range(2)}}],
+    }
+    capped = claims_mod.describe_changes(long_changed, verbose=False)
+    full = claims_mod.describe_changes(long_changed, verbose=True)
+    assert len(capped) == claims_mod.STALE_LINE_CAP and capped.endswith("…")
+    assert len(full) > claims_mod.STALE_LINE_CAP and "artifact_metrics.json modified" in full
+
+
+def test_p0_1_stale_dedup_and_high_fanout_folding(repo):
+    """P0-1: (claim_id, stage) 过期去重，且高扇出 (>=4 条共享同一过期 stage) 在 RESEARCH.md 折叠。"""
+    # C-030 两条证据指向同一 stage exp14，过期报告应去重为 1 条
+    write(repo / "claims/C-030.md",
+          "---\nid: C-030\nstatement: 双指标共用同一 stage\ndepends_on: []\nevidence:\n"
+          "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.median_ratio\n    value: \"0.82\"\n"
+          "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.median_ratio\n    value: \"0.82\"\n---\n")
+    claim(repo, "C-031", stage="exp14", value="0.82")
+    claim(repo, "C-032", stage="exp14", value="0.82")
+    # 此时共有 C-009, C-020, C-030, C-031, C-032 共 5 条挂在 exp14
+    edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.2')
+    r = claims(repo, "stale")
+    assert r.returncode == 1
+    assert r.stdout.count("C-030 的证据 exp14 已过期") == 1, r.stdout
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "实验 exp14 已过期（影响 5 条：" in head, head
+    assert head.count("的证据 exp14 已过期") == 0, head
+
+
+def test_p0_2_batch_inprocess_and_subgraph_filtering(repo, monkeypatch):
+    """P0-2: 进程内批处理只查一次 DVC，show / Bridge 按需子图过滤不触碰无关 stage。"""
+    # 增加独立实验 other_exp 与无关结论 C-090
+    write(repo / "code/other.py",
+          'import json, os\nos.makedirs("results/other", exist_ok=True)\n'
+          'json.dump({"v": 1}, open("results/other/m.json", "w"))\n')
+    sh(DVC + ["stage", "add", "-q", "-n", "other_exp", "-d", "code/other.py",
+              "-M", "results/other/m.json", "python3 code/other.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "other_exp"], repo)
+    write(repo / "claims/C-090.md",
+          "---\nid: C-090\nstatement: 独立实验\ndepends_on: []\nevidence:\n"
+          "  - stage: other_exp\n    metric: results/other/m.json:v\n    value: \"1\"\n---\n")
+    edit(repo / "code/other.py", '{"v": 1}', '{"v": 2}')  # 仅让无关 stage 过期
+
+    # 1) 进程内批处理计数验证：对全仓跑 stale 仅调用一次 _query_dvc_inprocess
+    calls: list[list[str]] = []
+    orig_query = claims_mod.DvcStatusCache._query_dvc_inprocess
+
+    def spy_query(self, targets):
+        calls.append(list(targets))
+        return orig_query(self, targets)
+
+    monkeypatch.setattr(claims_mod.DvcStatusCache, "_query_dvc_inprocess", spy_query)
+    errs: list[str] = []
+    cl = claims_mod.load_claims(repo, errs)
+    found = claims_mod.stale(repo, cl)
+    assert len(calls) == 1 and set(calls[0]) == {"prep", "exp14", "other_exp"}, calls
+    assert any("C-090 的证据 other_exp 已过期" in x for x in found) and not any("C-009" in x for x in found)
+
+    # 2) Bridge / show 子图过滤：只查 C-009 闭包，不查询 other_exp
+    calls.clear()
+    br = claims_mod.Bridge(repo, with_stale=True)
+    br.status({"C-009"}).get("C-009")
+    assert len(calls) == 1 and set(calls[0]) == {"prep", "exp14"}, calls
+    assert "other_exp" not in br.dvc_cache._queried
+    out = claims(repo, "show", "C-009").stdout
+    assert "# C-009（已支撑）" in out, out
+
+
+def test_p0_2_live_dvc_lock_contention_and_fast_mode(repo):
+    """P0-2: 实测持 DVC 锁时正常 index 退出码 2 且绝不污染 RESEARCH.md；--fast 无锁通过且能查代码/参数改动。"""
+    from dvc.lock import make_lock
+
+    assert claims(repo, "index").returncode == 0
+    sentinel = "# SENTINEL RESEARCH\n"
+    (repo / "RESEARCH.md").write_text(sentinel, encoding="utf-8")
+
+    lock_file = repo / ".dvc" / "tmp" / "lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lk = make_lock(lock_file, tmp_dir=lock_file.parent, friendly=True, hardlink_lock=False)
+    with lk:
+        # 持锁下 --fast 模式无锁通过
+        r_fast_stale = claims(repo, "stale", "--fast")
+        assert r_fast_stale.returncode == 0, r_fast_stale.stdout + r_fast_stale.stderr
+        r_fast_idx = claims(repo, "index", "--fast")
+        assert r_fast_idx.returncode == 0 and "--fast" in (repo / "RESEARCH.md").read_text(encoding="utf-8")
+
+        # 恢复哨兵，测试无 --fast 的真实锁冲突：必须退出码 2 且不覆盖 RESEARCH.md
+        (repo / "RESEARCH.md").write_text(sentinel, encoding="utf-8")
+        r_lock = claims(repo, "index")
+        assert r_lock.returncode == 2, (r_lock.returncode, r_lock.stdout, r_lock.stderr)
+        assert "DVC 锁冲突" in r_lock.stderr
+        assert (repo / "RESEARCH.md").read_text(encoding="utf-8") == sentinel
+
+    # --fast 能捕获同字节数代码改动（<= 1 MB MD5 校验）
+    edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.9')
+    r_fast_detect = claims(repo, "stale", "--fast")
+    assert r_fast_detect.returncode == 1 and "code/prep.py modified" in r_fast_detect.stdout, r_fast_detect.stdout
+
+
+def test_p0_3_stage_scoped_accept_autolocate_batch_and_stale_mtime(repo):
+    """P0-3: stage 级 accept 不被无关模块改动阻塞、--strict-repo 严审、自动定位 runinfo、批登记与旧 mtime 告警。"""
+    # 增加带 params.yaml 的无关模块
+    write(repo / "params.yaml", "exp14:\n  alpha: 1\nother:\n  beta: 2\n")
+    write(repo / "code/unrelated.py", "X = 1\n")
+    sh(DVC + ["stage", "add", "-q", "-f", "-n", "exp14", "-d", "code/exp.py", "-d", "results/prep/out.json",
+              "-p", "exp14.alpha", "-M", "results/exp14/metrics.json", "python3 code/exp.py"], repo)
+    sh(DVC + ["repro", "-q"], repo)
+    commit_all(repo, "add params and unrelated")
+
+    # 1) 改无关模块 code/unrelated.py（脏）+ params.yaml 的无关键 other.beta（脏）
+    edit(repo / "code/unrelated.py", "X = 1", "X = 999")
+    edit(repo / "params.yaml", "beta: 2", "beta: 99")
+    r = claims(repo, "runinfo", "exp14")  # 默认写 .claims/runs/exp14.json
+    assert r.returncode == 0, r.stderr
+    ri = json.loads((repo / ".claims/runs/exp14.json").read_text(encoding="utf-8"))
+    assert ri["schema"] == "claims-kit-runinfo/v1" and ri["dirty"] is True and ri["stage_dirty"] is False
+    sh(["python3", "code/exp.py"], repo)
+    # stage 级 accept 通过（自动定位 .claims/runs/exp14.json），--strict-repo 拒绝
+    r_strict = claims(repo, "accept", "exp14", "--strict-repo")
+    assert r_strict.returncode == 1 and "拒绝登记" in r_strict.stdout, r_strict.stdout
+    r_ok = claims(repo, "accept", "exp14")
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+
+    # 2) 修改自身声明参数 exp14.alpha -> stage 级 accept 拒绝
+    edit(repo / "params.yaml", "alpha: 1", "alpha: 2")
+    r_param = claims(repo, "accept", "exp14")
+    assert r_param.returncode == 1 and "params.yaml:exp14.alpha" in r_param.stdout, r_param.stdout
+    edit(repo / "params.yaml", "alpha: 2", "alpha: 1")
+
+    # 3) 删除 .claims/runs/exp14.json 后，自动回退到 outs 父目录 results/exp14/run.json 并告警陈旧 mtime
+    (repo / ".claims/runs/exp14.json").unlink()
+    assert claims(repo, "runinfo", "exp14", "--out", "results/exp14/run.json").returncode == 0
+    old_ts = json.loads((repo / "results/exp14/run.json").read_text(encoding="utf-8"))["created_at"] - 60
+    os.utime(repo / "results/exp14/metrics.json", (old_ts, old_ts))
+    r_old = claims(repo, "accept", "exp14")
+    assert r_old.returncode == 0 and "早于运行记录时间的旧文件" in r_old.stderr, r_old.stdout + r_old.stderr
+
+    # 4) 批登记 accept prep exp14 --run <shared_runinfo>
+    edit(repo / "code/unrelated.py", "X = 999", "X = 1")
+    edit(repo / "params.yaml", "beta: 99", "beta: 2")
+    assert claims(repo, "runinfo", "batch_job", "--out", ".claims/runs/batch.json").returncode == 0
+    sh(["python3", "code/prep.py"], repo)
+    sh(["python3", "code/exp.py"], repo)
+    r_batch = claims(repo, "accept", "prep", "exp14", "--run", ".claims/runs/batch.json")
+    assert r_batch.returncode == 0, r_batch.stdout + r_batch.stderr
+
+
+def test_p0_4_remote_only_ok_and_accept_lock(repo, tmp_path):
+    """P0-4: remote_only_ok 大产物仅在远端时不判过期并标「远端缓存」；accept-lock 校验并原子合入 dvc.lock。"""
+    # 让 exp14 额外产出 big.bin，指标 metrics.json 保留在本地
+    write(repo / "code/exp.py",
+          'import json, os\ns = json.load(open("results/prep/out.json"))["scale"]\n'
+          'os.makedirs("results/exp14", exist_ok=True)\n'
+          'open("results/exp14/big.bin", "wb").write(b"LARGE" * 100)\n'
+          'json.dump({"summary": {"median_ratio": round(0.82 * s, 4)}}, open("results/exp14/metrics.json", "w"))\n')
+    sh(DVC + ["stage", "add", "-q", "-f", "-n", "exp14", "-d", "code/exp.py", "-d", "results/prep/out.json",
+              "-o", "results/exp14/big.bin", "-M", "results/exp14/metrics.json", "python3 code/exp.py"], repo)
+    sh(DVC + ["repro", "-q"], repo)
+    commit_all(repo, "add big.bin out")
+
+    # 删除本地 big.bin 并清空 .dvc/cache（模拟大产物留在远端缓存）
+    (repo / "results/exp14/big.bin").unlink()
+    shutil.rmtree(repo / ".dvc/cache", ignore_errors=True)
+    # 默认 remote_only_ok=true：不判过期，透出「远端缓存」徽章
+    r_st = claims(repo, "stale")
+    assert r_st.returncode == 0, r_st.stdout + r_st.stderr
+    assert "[远端缓存]" in claims(repo, "show", "C-009").stdout
+    assert claims(repo, "index").returncode == 0
+    assert "exp14（远端缓存）" in (repo / "RESEARCH_ALL.md").read_text(encoding="utf-8")
+
+    # 本地篡改指标文件 -> 必须判过期；本地删除指标文件 -> remote_only_ok 也必须拒绝
+    orig_m = (repo / "results/exp14/metrics.json").read_text(encoding="utf-8")
+    (repo / "results/exp14/metrics.json").write_text('{"summary": {"median_ratio": 0.820001}}', encoding="utf-8")
+    r_tamper = claims(repo, "stale")
+    assert r_tamper.returncode == 1 and "results/exp14/metrics.json" in r_tamper.stdout, r_tamper.stdout
+    (repo / "results/exp14/metrics.json").unlink()
+    r_missing_m = claims(repo, "stale")
+    assert r_missing_m.returncode == 1 and "远端缓存模式下指标文件 results/exp14/metrics.json 本地不存在" in r_missing_m.stdout, r_missing_m.stdout
+    (repo / "results/exp14/metrics.json").write_text(orig_m, encoding="utf-8")
+
+    # 关闭 remote_only_ok: false -> 严格判过期
+    write(repo / "claims/_config.yaml", "remote_only_ok: false\n")
+    assert claims(repo, "stale").returncode == 1
+    write(repo / "claims/_config.yaml", "remote_only_ok: true\n")
+
+    # accept-lock：构造远端锁文件（仅更新 exp14），先测拒绝 cmd/dep 不匹配，再测原子选择性合并
+    import yaml
+    lock_data = yaml.safe_load((repo / "dvc.lock").read_text(encoding="utf-8"))
+    assert claims(repo, "runinfo", "exp14").returncode == 0
+
+    bad_lock = tmp_path / "bad.lock"
+    bad_data = json.loads(json.dumps(lock_data))
+    bad_data["stages"]["exp14"]["cmd"] = "python3 tampered.py"
+    bad_lock.write_text(yaml.safe_dump(bad_data, sort_keys=False), encoding="utf-8")
+    r_bad = claims(repo, "accept-lock", str(bad_lock), "exp14")
+    assert r_bad.returncode == 1 and "cmd 与本地 dvc.yaml 不一致" in r_bad.stdout, r_bad.stdout
+
+    # 合法远端锁：在本地移除 exp14 锁项并保留 prep，验证 accept-lock 只合并 exp14 且保留 prep
+    remote_lock = tmp_path / "remote.lock"
+    remote_only_exp = {"schema": lock_data["schema"], "stages": {"exp14": lock_data["stages"]["exp14"]}}
+    remote_lock.write_text(yaml.safe_dump(remote_only_exp, sort_keys=False), encoding="utf-8")
+    partial_local = {"schema": lock_data["schema"], "stages": {"prep": lock_data["stages"]["prep"]}}
+    (repo / "dvc.lock").write_text(yaml.safe_dump(partial_local, sort_keys=False), encoding="utf-8")
+    r_merge = claims(repo, "accept-lock", str(remote_lock), "exp14")
+    assert r_merge.returncode == 0, r_merge.stdout + r_merge.stderr
+    merged = yaml.safe_load((repo / "dvc.lock").read_text(encoding="utf-8"))
+    assert "prep" in merged["stages"] and "exp14" in merged["stages"]
+    assert claims(repo, "stale").returncode == 0
+
+
+def test_p0_4_attest_compat_pass_fail_and_invalidation(repo):
+    """P0-4: attest-compat 回归失败拒写、通过后标「回归等价豁免」、后续再改 dep 立即失效。"""
+    edit(repo / "code/exp.py", "import json, os", "import json, os  # refactor comment")
+    assert claims(repo, "stale").returncode == 1
+
+    # 回归测试失败 -> 拒绝写入豁免
+    r_fail = claims(repo, "attest-compat", "exp14", "--test-cmd", f"{sys.executable} -c 'import sys; sys.exit(1)'",
+                    "--reason", "fail test")
+    assert r_fail.returncode == 1 and not (repo / "claims/_attestations.yaml").exists()
+
+    # 回归测试通过 -> 写入豁免，stale 放行，show/index 显示「回归等价豁免」
+    r_ok = claims(repo, "attest-compat", "exp14", "--test-cmd", f"{sys.executable} -c 'print(1)'",
+                  "--reason", "纯注释等价重构")
+    assert r_ok.returncode == 0 and (repo / "claims/_attestations.yaml").exists()
+    assert claims(repo, "stale").returncode == 0
+    assert "[回归等价豁免]" in claims(repo, "show", "C-009").stdout
+    assert claims(repo, "index").returncode == 0
+    assert "exp14（回归等价豁免）" in (repo / "RESEARCH_ALL.md").read_text(encoding="utf-8")
+
+    # 再次修改 dep -> 豁免立即失效
+    edit(repo / "code/exp.py", "# refactor comment", "# another edit")
+    r_inv = claims(repo, "stale")
+    assert r_inv.returncode == 1 and "code/exp.py modified" in r_inv.stdout, r_inv.stdout
+
+
+def test_p0_5_no_recent_lag_recent_filter_and_managed_hook_worktree(repo, tmp_path):
+    """P0-5: RESEARCH.md 不含最近改动（二次提交 0 滞后）、recent 过滤已归档/删除、托管块 hook 保留自定义代码、支持 worktree 与非 git 保护。"""
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "## 最近改动" not in head
+
+    # 安装 hook 并提交索引 -> 后续无关提交必须一次通过（无滞后循环）
+    assert claims(repo, "hook").returncode == 0
+    sh(["git", "add", "-A"], repo)
+    assert run_env(repo, ["git", "commit", "-qm", "add index"], CLAIMS_PYTHON=sys.executable).returncode == 0
+    write(repo / "NOTES.md", "unrelated note\n")
+    sh(["git", "add", "NOTES.md"], repo)
+    r2 = run_env(repo, ["git", "commit", "-qm", "unrelated"], CLAIMS_PYTHON=sys.executable)
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+
+    # recent 过滤已删除和已撤回条目（先新增再删除 C-099，同时撤回 C-015）
+    claim(repo, "C-099", deps=["A-001"])
+    assert claims(repo, "index").returncode == 0
+    sh(["git", "add", "-A"], repo)
+    assert run_env(repo, ["git", "commit", "-qm", "add C-099"], CLAIMS_PYTHON=sys.executable).returncode == 0
+    set_status(repo, "C-015", "retracted")
+    (repo / "claims/C-099.md").unlink()
+    assert claims(repo, "index").returncode == 0
+    sh(["git", "add", "-A"], repo)
+    assert run_env(repo, ["git", "commit", "-qm", "retract C-015 and delete C-099"], CLAIMS_PYTHON=sys.executable).returncode == 0
+    rec_out = claims(repo, "recent").stdout
+    assert "C-009" in rec_out and "C-015" not in rec_out and "C-099" not in rec_out, rec_out
+
+    # 托管标记块：自定义 hook + --force 安全追加 + 二次 hook --fast 幂等更新并保留自定义代码
+    hook_path = repo / ".git/hooks/pre-commit"
+    hook_path.write_text("#!/bin/sh\necho CUSTOM_OK > .custom_ran\n", encoding="utf-8")
+    assert claims(repo, "hook").returncode == 1
+    assert claims(repo, "hook", "--force").returncode == 0
+    txt1 = hook_path.read_text(encoding="utf-8")
+    assert "CUSTOM_OK" in txt1 and claims_mod.HOOK_START in txt1 and "index > /dev/null" in txt1
+    assert claims(repo, "hook", "--fast").returncode == 0
+    txt2 = hook_path.read_text(encoding="utf-8")
+    assert "CUSTOM_OK" in txt2 and txt2.count(claims_mod.HOOK_START) == 1 and "index --fast > /dev/null" in txt2
+
+    # git worktree 中运行 hook 不报 ValueError
+    wt = tmp_path / "wt-branch"
+    sh(["git", "worktree", "add", "-q", "-b", "feat-wt", str(wt)], repo)
+    r_wt = claims(wt, "hook")
+    assert r_wt.returncode == 0, r_wt.stdout + r_wt.stderr
+    sh(["git", "worktree", "remove", "--force", str(wt)], repo)
+
+    # 非 git 目录运行 hook 干净退出 1
+    non_git = tmp_path / "plain_dir"
+    (non_git / "tools").mkdir(parents=True)
+    shutil.copy(SCRIPT, non_git / "tools/claims.py")
+    r_ng = claims(non_git, "hook")
+    assert r_ng.returncode == 1 and "不是 git 仓库" in r_ng.stderr
+
+
+def test_p0_6_import_binary_safe_merge_fail_numbers_and_generated_macros(repo, tmp_path):
+    """P0-6: import 保护含 CRLF 的二进制 PNG/PDF、捕获 git merge 硬失败、识别符号翻转/科学计数法、监控 generated_files 宏。"""
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"ABC\r\nDEF\x00\xff\r\n"
+    pdf_bytes = b"%PDF-1.4\r\n1 0 obj\r\n<<>>\r\nendobj\r\n%%EOF\r\n"
+    write(repo / "claims/_config.yaml", "generated_files:\n  - paper/generated/macros.tex\n")
+    write(repo / "paper/generated/macros.tex", "\\newcommand{\\MainAcc}{94.2\\%}\n")
+    (repo / "paper/fig.png").write_bytes(png_bytes)
+    (repo / "paper/chart.pdf").write_bytes(pdf_bytes)
+    write(repo / "paper/main.tex", "增益 0.82，误差 1.2e-3，精度 \\MainAcc。 %C-009\n")
+    commit_all(repo, "add binary and generated macros")
+
+    pkg = tmp_path / "pkg"
+    assert claims(repo, "export", str(pkg)).returncode == 0
+    # 1) 模拟硬合并失败：本地放一个未跟踪文件 paper/collide.tex，导入包也新增同名文件
+    write(repo / "paper/collide.tex", "local untracked\n")
+    write(pkg / "collide.tex", "incoming tracked\n")
+    r_fail = claims(repo, "import", str(pkg))
+    assert r_fail.returncode != 0 and "合并导入分支" in r_fail.stderr, r_fail.stdout + r_fail.stderr
+    (repo / "paper/collide.tex").unlink()
+    (pkg / "collide.tex").unlink()
+    # 清理上一次残留的 import/* 分支
+    for br in sh(["git", "branch", "--list", "import/*"], repo).stdout.split():
+        if br.startswith("import/"):
+            sh(["git", "branch", "-D", br], repo)
+
+    # 2) 修改 PNG/PDF（仍保留 \r\n），并触发符号翻转 0.82 -> -0.82、科学计数法 1.2e-3 -> 1.2e+3、宏被硬编码替换
+    new_png = png_bytes + b"MOD\r\n"
+    new_pdf = pdf_bytes + b"%mod\r\n"
+    (pkg / "fig.png").write_bytes(new_png)
+    (pkg / "chart.pdf").write_bytes(new_pdf)
+    write(pkg / "main.tex", "增益 -0.82，误差 1.2e+3，精度 94.2\\%。 %C-009\n")
+    r_imp = claims(repo, "import", str(pkg))
+    assert r_imp.returncode == 0, r_imp.stdout + r_imp.stderr
+    assert (repo / "paper/fig.png").read_bytes() == new_png
+    assert (repo / "paper/chart.pdf").read_bytes() == new_pdf
+    report = next((repo / "imports").glob("*.md")).read_text(encoding="utf-8")
+    assert "删数字 0.82" in report and "加数字 -0.82" in report, report
+    assert "1.2e-3" in report and "1.2e+3" in report, report
+    assert "删取数宏 \\MainAcc" in report and "可能把取数宏换成了写死的数" in report, report
+
+
+def test_p0_7_wait_states_missing_limit_and_bridge_mutable_ref(pair, tmp_path):
+    """P0-7: jobs/wait 支持 completed/quarantined 及 --missing-limit 退出 1；Bridge 拒绝 HEAD/main 等可变引用。"""
+    up, down, pin = pair
+    feed = tmp_path / "feed.jsonl"
+    env = {"CLAIMS_JOBS_CMD": f"cat '{feed}'"}
+    w = [sys.executable, "tools/claims.py", "wait", "--every", "0.05", "--timeout", "5"]
+
+    write(feed, json.dumps({"task_id": "job_ok-1", "state": "completed"}) + "\n")
+    assert run_env(up, w + ["job_ok"], **env).returncode == 0
+
+    write(feed, json.dumps({"task_id": "job_q-1", "state": "quarantined"}) + "\n")
+    assert run_env(up, w + ["job_q"], **env).returncode == 1
+
+    write(feed, "")
+    r_miss = run_env(up, w + ["--missing-limit", "2", "ghost_job"], **env)
+    assert r_miss.returncode == 1 and "连续 2 次轮询未找到" in r_miss.stderr, r_miss.stdout + r_miss.stderr
+
+    # Bridge 拒绝可变 ref（HEAD / main）
+    ext_claim(down, "C-030", "p31a:C-001", "HEAD")
+    ext_claim(down, "C-031", "p31a:C-001", "main")
+    r_chk = claims(down, "check")
+    assert r_chk.returncode == 1
+    assert "C-030: p31a:C-001 的 commit「HEAD」必须是 7–40 位十六进制提交哈希" in r_chk.stdout, r_chk.stdout
+    assert "C-031: p31a:C-001 的 commit「main」必须是 7–40 位十六进制提交哈希" in r_chk.stdout, r_chk.stdout
+
+
+def test_p1_1_config_yaml_and_collect_jobs_hygiene(repo, tmp_path):
+    """P1-1: _config.yaml 驱动全部配置；collect_jobs 忽略业务 run.json、最新去重、最长前缀匹配、已登记标注。"""
+    feed = tmp_path / "q.jsonl"
+    write(feed, "\n".join([
+        json.dumps({"task_id": "s4-facts-999", "state": "working"}),
+        json.dumps({"task_id": "s4-111", "state": "failed"}),
+        json.dumps({"task_id": "other-222", "state": "running"}),
+    ]) + "\n")
+    write(repo / "claims/_config.yaml", (
+        "source_paths:\n  - code\n  - custom_src\n"
+        "runinfo_dir: .custom_runs\n"
+        "jobs:\n"
+        f"  status_cmd: \"cat '{feed}'\"\n"
+        "  prefix: \"s4\"\n"
+        "  done_states:\n    - done\n    - custom_done\n"
+    ))
+    # runinfo 写入自定义 runinfo_dir
+    assert claims(repo, "runinfo", "s4").returncode == 0
+    assert (repo / ".custom_runs/s4.json").exists()
+
+    # 业务 JSON（无 kit schema 也缺 stage/commit/dirty）必须被忽略
+    write(repo / "results/biz/run.json", json.dumps({"model": "vit", "epochs": 10}))
+
+    # s4-facts 同时存在旧记录与新记录 -> 取最新时间戳；远端 s4-facts-999 命中 s4-facts 不被 s4 劫持
+    write(repo / "results/s4-facts/run.json", json.dumps({
+        "schema": "claims-kit-runinfo/v1", "stage": "s4-facts", "commit": "abc", "dirty": False, "created_at": 100.0,
+    }))
+    write(repo / "results/s4-facts/status.json", json.dumps({"state": "old_state"}))
+    write(repo / ".custom_runs/s4-facts.json", json.dumps({
+        "schema": "claims-kit-runinfo/v1", "stage": "s4-facts", "commit": "abc", "dirty": False, "created_at": 200.0,
+    }))
+
+    # 已 accept 登记的 exp14 -> 显示「已登记」
+    assert claims(repo, "runinfo", "exp14").returncode == 0
+    sh(["python3", "code/exp.py"], repo)
+    assert claims(repo, "accept", "exp14").returncode == 0
+
+    out = claims(repo, "jobs").stdout
+    assert "biz" not in out and "other-222" not in out, out
+    assert "| s4-facts | working |" in out, out
+    assert "| s4 | failed |" in out, out
+    assert "| exp14 | 已登记 |" in out, out
+
+    # 自定义 done_states 生效
+    write(feed, json.dumps({"task_id": "s4-111", "state": "custom_done"}) + "\n")
+    assert claims(repo, "wait", "--every", "0.05", "--timeout", "2", "s4").returncode == 0
+
+
+def test_p1_2_metric_keys_snapshot_and_check_diagnostics(repo):
+    """P1-2: 点号键/JSON Pointer/len() 解析、bool/半步舍入比较、check 未知字段/缺键/聚合/未声明指标/.dvcignore/--strict。"""
+    data = {
+        "S3|<=0.95": {"acc": 0.91},
+        "a/b": {"p99.5": 12.3},
+        "violations": ["v1", "v2"],
+        "ok": True,
+    }
+    assert claims_mod.metric_value(data, "S3|<=0.95.acc") == 0.91
+    assert claims_mod.metric_value(data, "/S3|<=0.95/acc") == 0.91
+    assert claims_mod.metric_value(data, "/a~1b/p99.5") == 12.3
+    assert claims_mod.metric_value(data, "len(violations)") == 2
+    assert claims_mod.same_as_snapshot(True, "true") is True
+    assert claims_mod.same_as_snapshot(False, "TRUE") is False
+    assert claims_mod.same_as_snapshot(46.25, "46.2") is True
+    assert claims_mod.same_as_snapshot(46.25, "46.3") is True
+    assert claims_mod.same_as_snapshot(-0.82, "-0.82") is True
+    assert claims_mod.same_as_snapshot(-0.82, "0.82") is False
+
+    # 干净仓库 --strict 通过并输出汇总与 DVC 覆盖尾行
+    r_clean = claims(repo, "check", "--strict")
+    assert r_clean.returncode == 0 and "DVC 覆盖: 已引用 1 / 已锁定 2 个 stage" in r_clean.stdout, r_clean.stdout
+
+    # 构造各项 check 诊断：低阈值聚合警告、未知字段、缺指标键、未声明指标路径、目录依赖缺 .dvcignore
+    write(repo / "claims/_config.yaml", "aggregate_stage_warn_threshold: 2\n")
+    write(repo / "results/undeclared.json", '{"x": 1}')
+    write(repo / "code/pkg/util.py", "V = 1\n")
+    sh(DVC + ["stage", "add", "-q", "-f", "-n", "exp14", "-d", "code/exp.py", "-d", "code/pkg",
+              "-d", "results/prep/out.json", "-M", "results/exp14/metrics.json", "python3 code/exp.py"], repo)
+    write(repo / "claims/C-040.md",
+          "---\nid: C-040\nstatement: 诊断测试\ndepend_on: []\ndepends_on: []\nevidence:\n"
+          "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.no_such_key\n    value: \"1\"\n"
+          "  - stage: exp14\n    metric: results/undeclared.json:x\n    value: \"1\"\n---\n")
+    r_diag = claims(repo, "check")
+    assert r_diag.returncode == 1, r_diag.stdout
+    for expected in (
+        "C-040: 未知字段「depend_on」",
+        "C-040: 指标 results/exp14/metrics.json:summary.no_such_key 解析失败",
+        "指标文件 results/undeclared.json 未声明在实验 exp14",
+        "实验 exp14 挂了 4 条有效证据（超过阈值 2）",
+        "建议在 .dvcignore 中忽略 __pycache__/ 与 *.py[cod]",
+        "错误分类：",
+        "警告分类：",
+        "DVC 覆盖:",
+    ):
+        assert expected in r_diag.stdout, (expected, r_diag.stdout)
+
+    # 仅留警告（无错误）时普通 check 返回 0，--strict 返回 1
+    write(repo / "claims/C-040.md",
+          "---\nid: C-040\nstatement: 仅警告\ndepend_on: []\ndepends_on: []\nevidence: []\n---\n")
+    assert claims(repo, "check").returncode == 0
+    assert claims(repo, "check", "--strict").returncode == 1
+
+
+def test_p1_3_decision_kind_dvc_coverage_and_archive_reset(repo):
+    """P1-3: D-nnn 决策语义与下游依赖、RESEARCH.md DVC 覆盖行、archive-reset 高水位防编号冲突。"""
+    write(repo / "claims/D-001.md",
+          "---\nid: D-001\nstatement: 统一使用 L2 损失\nscope: 全实验\ndepends_on: []\nevidence: []\n---\n")
+    claim(repo, "C-025", deps=["D-001"])
+    assert claims(repo, "check").returncode == 0
+    assert "# D-001（决策）" in claims(repo, "show", "D-001", "--no-stale").stdout
+    assert "# C-025（已支撑）" in claims(repo, "show", "C-025", "--no-stale").stdout
+    assert "D-001  决策" in claims(repo, "ls", "--kind", "D", "--no-stale").stdout
+
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    full = (repo / "RESEARCH_ALL.md").read_text(encoding="utf-8")
+    assert "决策 1 条" in head and "DVC 覆盖: 已引用 1 / 已锁定 2 个 stage" in head, head
+    assert "## 决策" in full and "| D-001 | 决策 |" in full, full
+
+    # archive-reset 迁移活跃条目并记录水位 A=1, C=25, D=1，新建不复用旧编号
+    r_ar = claims(repo, "archive-reset", "_archive/phase1")
+    assert r_ar.returncode == 0, r_ar.stdout + r_ar.stderr
+    assert (repo / "_archive/phase1/claims/C-025.md").exists()
+    assert (repo / "_archive/phase1/RESEARCH.md").exists()
+    assert not (repo / "claims/C-025.md").exists()
+    assert "high_water:" in (repo / "claims/_state.yaml").read_text(encoding="utf-8")
+
+    r_new = claims(repo, "new", "--kind", "C", "--statement", "归档后新结论")
+    assert r_new.returncode == 0 and "C-026" in r_new.stdout and (repo / "claims/C-026.md").exists()
+    r_dup = claims(repo, "new", "--kind", "C", "--id", "C-010", "--statement", "复用旧号应失败")
+    assert r_dup.returncode == 1 and "历史水位" in r_dup.stderr
+
+
+def test_p1_4_lifecycle_new_supersede_sync_values_and_impact(repo):
+    """P1-4: new / supersede / sync-values (预演与 --apply) / impact (紧凑、--verbose、--max-depth)。"""
+    # 1) new 生成合规文件且自动越过现有最大号 C-020 -> C-021
+    r_new = claims(repo, "new", "--kind", "C", "--statement", "新结论", "--scope", "case39",
+                   "--depends-on", "A-001:沿用前提",
+                   "--evidence", "exp14:results/exp14/metrics.json:summary.median_ratio:0.82")
+    assert r_new.returncode == 0 and (repo / "claims/C-021.md").exists(), r_new.stdout + r_new.stderr
+    assert claims(repo, "check").returncode == 0
+
+    # 2) supersede 联动更新并列出下游与 .tex 引用
+    write(repo / "paper/main.tex", PAPER + "补充引用。 %C-009\n")
+    r_sup = claims(repo, "supersede", "C-009", "C-021")
+    assert r_sup.returncode == 0, r_sup.stdout + r_sup.stderr
+    assert "status: superseded" in (repo / "claims/C-009.md").read_text(encoding="utf-8")
+    assert "supersedes: C-009" in (repo / "claims/C-021.md").read_text(encoding="utf-8")
+    assert "需要迁移的下游 depends_on：C-012" in r_sup.stdout
+    assert "paper/main.tex:4" in r_sup.stdout
+
+    # 3) sync-values：先预演不改文件，再 --apply 就地更新并保持引号与正文
+    edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.1')
+    sh(DVC + ["repro", "-q"], repo)
+    before_c21 = (repo / "claims/C-021.md").read_text(encoding="utf-8")
+    r_dry = claims(repo, "sync-values", "C-021")
+    assert r_dry.returncode == 0 and "'0.82' -> '0.902'" in r_dry.stdout and "预演模式" in r_dry.stdout
+    assert (repo / "claims/C-021.md").read_text(encoding="utf-8") == before_c21
+    r_app = claims(repo, "sync-values", "C-021", "--apply")
+    assert r_app.returncode == 0 and "已更新 1 处" in r_app.stdout
+    after_c21 = (repo / "claims/C-021.md").read_text(encoding="utf-8")
+    assert 'value: "0.902"' in after_c21
+    assert "C-021" not in claims(repo, "stale").stdout
+
+    # 4) impact 紧凑默认截断（>20 条）、--verbose 全展开、--max-depth 限制深度
+    for i in range(100, 125):
+        claim(repo, f"C-{i}", deps=["C-012"])
+    claim(repo, "C-200", deps=["C-100"])
+    claim(repo, "C-201", deps=["C-200"])
+    r_cmp = claims(repo, "impact", "C-009")
+    assert r_cmp.returncode == 0 and "另有" in r_cmp.stdout and "--verbose" in r_cmp.stdout
+    r_v = claims(repo, "impact", "C-009", "--verbose")
+    assert "另有" not in r_v.stdout and "C-201" in r_v.stdout
+    r_md = claims(repo, "impact", "C-009", "--max-depth", "2", "--verbose")
+    assert "C-100" in r_md.stdout and "C-200" not in r_md.stdout and "--max-depth 2" in r_md.stdout
+
+
+def test_p1_5_p1_6_find_root_fallback_root_flags_and_uv_help(tmp_path):
+    """P1-5 & P1-6: 非 git 父目录调用子仓脚本自动回退 find_root()、-C/--root 前置与后置均有效、uv run --help 走锁文件正常。"""
+    parent = tmp_path / "non_git_workspace"
+    sub = mini_repo(parent / "subproject")
+    claim(sub, "A-001")
+    commit_all(sub, "init sub")
+
+    # 从无 .git 也无 claims/ 的父目录直接调用 subproject/tools/claims.py
+    r_fb = subprocess.run([sys.executable, str(sub / "tools/claims.py"), "check"],
+                          cwd=parent, capture_output=True, text=True)
+    assert r_fb.returncode == 0 and "共 1 条（前提 1" in r_fb.stdout, r_fb.stdout + r_fb.stderr
+
+    # -C / --root 放在子命令前或后均可
+    r_pre = subprocess.run([sys.executable, str(SCRIPT), "-C", str(sub), "check"],
+                           cwd=parent, capture_output=True, text=True)
+    r_post = subprocess.run([sys.executable, str(SCRIPT), "check", "--root", str(sub)],
+                            cwd=parent, capture_output=True, text=True)
+    assert r_pre.returncode == 0 and "共 1 条" in r_pre.stdout, r_pre.stdout + r_pre.stderr
+    assert r_post.returncode == 0 and "共 1 条" in r_post.stdout, r_post.stdout + r_post.stderr
+
+    # P1-6: uv run -p 3.13 template/tools/claims.py --help 兼容现有 claims.py.lock
+    if shutil.which("uv"):
+        r_uv = subprocess.run(["uv", "run", "-p", "3.13", str(SCRIPT), "--help"],
+                              cwd=KIT, capture_output=True, text=True)
+        assert r_uv.returncode == 0 and "accept-lock" in r_uv.stdout and "attest-compat" in r_uv.stdout, r_uv.stderr
+
+
+def test_check_skips_live_metric_key_for_inactive_claims(repo):
+    """已被替代/已撤回条目跳过现行磁盘指标键解析；活跃条目仍报错，且格式语法错误仍拦截。"""
+    write(
+        repo / "claims/C-030.md",
+        "---\nid: C-030\nstatement: 旧口径结论\ndepends_on: []\nevidence:\n"
+        "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.removed_key\n    value: \"1\"\n---\n",
+    )
+    r_act = claims(repo, "check")
+    assert r_act.returncode == 1 and "C-030: 指标" in r_act.stdout and "解析失败" in r_act.stdout, r_act.stdout
+
+    # 标记 C-030 为 superseded 并由 C-031 替代，同时加一条 retracted 条目
+    write(
+        repo / "claims/C-030.md",
+        "---\nid: C-030\nstatus: superseded\nstatement: 旧口径结论\ndepends_on: []\nevidence:\n"
+        "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.removed_key\n    value: \"1\"\n---\n",
+    )
+    write(
+        repo / "claims/C-031.md",
+        "---\nid: C-031\nstatement: 新口径结论\ndepends_on: []\nsupersedes: C-030\nevidence:\n"
+        "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.median_ratio\n    value: \"0.82\"\n---\n",
+    )
+    write(
+        repo / "claims/C-032.md",
+        "---\nid: C-032\nstatus: retracted\nstatement: 已撤回结论\ndepends_on: []\nevidence:\n"
+        "  - stage: exp14\n    metric: results/exp14/metrics.json:summary.removed_key\n    value: \"1\"\n---\n",
+    )
+    r_ok = claims(repo, "check")
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    r_strict = claims(repo, "check", "--strict")
+    assert r_strict.returncode == 0, r_strict.stdout + r_strict.stderr
+
+    # 非活跃条目若 metric 语法本身非法（缺冒号），仍须报错
+    write(
+        repo / "claims/C-032.md",
+        "---\nid: C-032\nstatus: retracted\nstatement: 格式非法\ndepends_on: []\nevidence:\n"
+        "  - stage: exp14\n    metric: results/exp14/metrics.json\n    value: \"1\"\n---\n",
+    )
+    r_bad = claims(repo, "check")
+    assert r_bad.returncode == 1 and "metric 应写成 文件路径:键" in r_bad.stdout, r_bad.stdout
+
+
+def test_fast_mode_dvc_add_interpolation_yaml12_and_small_dir_deps(repo):
+    """回归：含 .dvc 数据源、foreach/${...} 模板、YAML 1.2 科学计数法与小目录依赖时，--fast 与全量一致。"""
+    # 1) 子目录 dvc add 数据源（无 .name 属性的 Stage）
+    write(repo / "data/sub/raw.txt", "alpha=1\n")
+    sh(DVC + ["add", "-q", "data/sub/raw.txt"], repo)
+
+    # 2) 小代码目录依赖与 .dvcignore
+    write(repo / ".dvcignore", "__pycache__/\n*.py[cod]\n.DS_Store\n.claims/\n")
+    write(repo / "code/lib/helper.py", "FACTOR = 1.0\n")
+    write(
+        repo / "code/run_case.py",
+        "import json, pathlib, sys\n"
+        "sys.path.insert(0, 'code/lib')\n"
+        "import helper\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text(json.dumps({'val': helper.FACTOR, 'tol': sys.argv[2]}))\n",
+    )
+    write(
+        repo / "params.yaml",
+        "volt:\n  tol_v: 1.0e-9\n  tol_p: 1e-06\n  flag: true\ncases:\n  c1:\n    src: data/sub/raw.txt\n",
+    )
+    dvc_yaml = (repo / "dvc.yaml").read_text(encoding="utf-8")
+    dvc_yaml += (
+        "  eval_case:\n"
+        "    foreach: ${cases}\n"
+        "    do:\n"
+        "      cmd: python3 code/run_case.py results/case_${key}/m.json ${volt.tol_v}\n"
+        "      deps:\n"
+        "        - code/run_case.py\n"
+        "        - code/lib\n"
+        "        - ${item.src}\n"
+        "      params:\n"
+        "        - volt\n"
+        "      metrics:\n"
+        "        - results/case_${key}/m.json:\n"
+        "            cache: false\n"
+    )
+    write(repo / "dvc.yaml", dvc_yaml)
+    sh(DVC + ["repro", "-q", "eval_case@c1"], repo)
+    write(
+        repo / "claims/C-050.md",
+        "---\nid: C-050\nstatement: 模板与小目录依赖测试\ndepends_on: []\nevidence:\n"
+        "  - stage: eval_case@c1\n    metric: results/case_c1/m.json:val\n    value: \"1.0\"\n---\n",
+    )
+    commit_all(repo, "add dvc data stage, foreach interpolation, yaml12 params, and dir dep")
+
+    # 3) 验证 DvcGraph 正确加载 .dvc 数据源并接入上游 DAG，且纯 YAML 回退也能展开模板
+    g = claims_mod.DvcGraph(repo)
+    assert "data/sub/raw.txt.dvc" in g.stages and g.stages["data/sub/raw.txt.dvc"].is_data_source
+    assert g.stages["data/sub/raw.txt.dvc"].outs == ["data/sub/raw.txt"]
+    assert "data/sub/raw.txt.dvc" in g.upstreams["eval_case@c1"]
+    assert "1e-09" in str(g.named_stages["eval_case@c1"].cmd) or "1e-9" in str(g.named_stages["eval_case@c1"].cmd)
+    pure = claims_mod._parse_dvc_yaml_pure(repo)
+    assert "eval_case@c1" in pure and "data/sub/raw.txt" in pure["eval_case@c1"].deps
+    assert "${" not in str(pure["eval_case@c1"].cmd)
+
+    # 4) 干净状态下全量与 --fast 均返回 0（无命令插值误报，无 YAML 1.1/1.2 1.0e-9 vs 1e-09 误报）
+    r_full = claims(repo, "stale")
+    r_fast = claims(repo, "stale", "--fast")
+    assert r_full.returncode == 0, r_full.stdout + r_full.stderr
+    assert r_fast.returncode == 0, r_fast.stdout + r_fast.stderr
+
+    # 5) 同字节修改小代码目录内文件：--fast 与全量均捕获 code/lib modified
+    edit(repo / "code/lib/helper.py", "FACTOR = 1.0", "FACTOR = 2.0")
+    r_full_dir = claims(repo, "stale")
+    r_fast_dir = claims(repo, "stale", "--fast")
+    assert r_full_dir.returncode == 1 and "code/lib modified" in r_full_dir.stdout, r_full_dir.stdout
+    assert r_fast_dir.returncode == 1 and "code/lib modified" in r_fast_dir.stdout, r_fast_dir.stdout
+
+    # 6) 还原目录后把 bool true 改为 int 1：--fast 也能区分 bool 与 int
+    edit(repo / "code/lib/helper.py", "FACTOR = 2.0", "FACTOR = 1.0")
+    edit(repo / "params.yaml", "flag: true", "flag: 1")
+    r_fast_bool = claims(repo, "stale", "--fast")
+    assert r_fast_bool.returncode == 1 and "params.yaml:volt modified" in r_fast_bool.stdout, r_fast_bool.stdout
