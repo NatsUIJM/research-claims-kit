@@ -56,6 +56,27 @@ def claim(repo, cid, status="supported", deps=(), stage=None, value=None, extra=
           f"depends_on:{dep_yaml}\nevidence:{ev}\n{extra}---\n理由。\n")
 
 
+def decision(repo, cid, basis="external", source="DOI:10.0000/test", deps=(), stage=None, value=None, scope="case39", extra=""):
+    dep_yaml = "".join(f"\n  - id: {d}\n    why: 测试依赖" for d in deps) or " []"
+    ev = (f"\n  - stage: {stage}\n    metric: results/{stage}/metrics.json:summary.median_ratio"
+          f"\n    value: \"{value}\"") if stage else " []"
+    src_line = f'source: "{source}"\n' if source else ""
+    scope_line = f"scope: {scope}\n" if scope else ""
+    write(repo / "claims" / f"{cid}.md",
+          f"---\nid: {cid}\nbasis: {basis}\nstatement: {cid} 的陈述\n{scope_line}{src_line}"
+          f"depends_on:{dep_yaml}\nevidence:{ev}\n{extra}---\n理由。\n")
+
+
+def question(repo, cid, targets, status="open", resolved_by=(), stage=None, value=None, extra=""):
+    t_yaml = "".join(f"\n  - {t}" for t in targets)
+    rb_yaml = ("\nresolved_by:" + "".join(f'\n  - "{r}"' for r in resolved_by)) if resolved_by else ""
+    ev = (f"\n  - stage: {stage}\n    metric: results/{stage}/metrics.json:summary.median_ratio"
+          f"\n    value: \"{value}\"") if stage else " []"
+    write(repo / "claims" / f"{cid}.md",
+          f"---\nid: {cid}\nstatus: {status}\nstatement: {cid} 的质疑\ntargets:{t_yaml}{rb_yaml}\n"
+          f"evidence:{ev}\n{extra}---\n核查原因。\n")
+
+
 def set_status(repo, cid, status):
     p = repo / "claims" / f"{cid}.md"
     p.write_text(p.read_text(encoding="utf-8").replace("status: supported", f"status: {status}"), encoding="utf-8")
@@ -93,8 +114,8 @@ def _base_repo(tmp_path_factory):
     sh(DVC + ["stage", "add", "-q", "-n", "exp14", "-d", "code/exp.py", "-d", "results/prep/out.json",
               "-M", "results/exp14/metrics.json", "python3 code/exp.py"], r)
     sh(DVC + ["repro", "-q"], r)
-    claim(r, "A-001")
-    claim(r, "C-009", deps=["A-001"], stage="exp14", value="0.82")
+    decision(r, "D-001", basis="external", source="DOI:10.0000/test")
+    claim(r, "C-009", deps=["D-001"], stage="exp14", value="0.82")
     claim(r, "C-012", deps=["C-009"])
     claim(r, "C-015", deps=["C-012"])
     claim(r, "C-020", stage="exp14", value="0.82")
@@ -150,13 +171,13 @@ def test_impact_lists_downstream_and_changes_nothing(repo):
     down, shared = r.stdout.split("## 引用了同一实验的结论")
     assert "C-012 → C-009" in down and "C-015 → C-012 → C-009" in down
     assert "论文位置：paper/main.tex:1" in down and "论文位置：paper/main.tex:2" in down
-    assert "A-001" not in r.stdout  # 上游不出现
+    assert "D-001" not in r.stdout  # 上游不出现
     assert "C-020" in shared and "C-020" not in down
     assert digest(repo / "claims") == before
 
 
 def test_supersedes_does_not_propagate(repo):
-    claim(repo, "C-021", deps=["A-001"], stage="exp14", value="0.82", extra="supersedes: C-009\n")
+    claim(repo, "C-021", deps=["D-001"], stage="exp14", value="0.82", extra="supersedes: C-009\n")
     set_status(repo, "C-009", "superseded")
     out = claims(repo, "impact", "C-009").stdout
     assert "C-021" not in out.split("## 引用了同一实验的结论")[0]  # 新版本不算下游
@@ -237,9 +258,9 @@ def read_index(repo):
 def test_index_is_derived_and_deterministic(repo):
     assert claims(repo, "index").returncode == 0
     head, full = read_index(repo)
-    assert "已支撑 4、待验证 0" in head and "- 前提 1 条" in head, head
+    assert "决策 1 条（外部 1、实证 0、暂定假设 0）" in head and "已支撑 4、有条件支撑 0、受质疑 0、待验证 0" in head, head
     assert "| C-012 | 已支撑 | C-012 的陈述 | C-009 | — | paper/main.tex#文件头 |" in full, full
-    assert "| A-001 | 前提 | A-001 的陈述 | — | — | — |" in full and "| C-" not in head
+    assert "| D-001 | 外部背书 | 决策 | D-001 的陈述 | DOI:10.0000/test | — |" in full and "| C-" not in head
     edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.1')  # 证据过期：状态跟着变，不用人改
     assert claims(repo, "index").returncode == 0
     head, full = read_index(repo)
@@ -464,8 +485,8 @@ def ext_claim(repo: Path, cid: str, ref: str, pin: str):
 @pytest.fixture
 def pair(tmp_path):
     up = mini_repo(tmp_path / "up", "downstreams:\n  proj: ../down\n")
-    claim(up, "A-001")
-    claim(up, "C-001", deps=["A-001"])
+    decision(up, "D-001", basis="external", source="DOI:10.0000/up")
+    claim(up, "C-001", deps=["D-001"])
     claim(up, "C-002", deps=["C-001"])
     claim(up, "C-003")  # 没有证据也没有依赖：上游待验证
     pin = commit_all(up)
@@ -862,7 +883,7 @@ def test_p0_5_no_recent_lag_recent_filter_and_managed_hook_worktree(repo, tmp_pa
     assert r2.returncode == 0, r2.stdout + r2.stderr
 
     # recent 过滤已删除和已撤回条目（先新增再删除 C-099，同时撤回 C-015）
-    claim(repo, "C-099", deps=["A-001"])
+    claim(repo, "C-099", deps=["D-001"])
     assert claims(repo, "index").returncode == 0
     sh(["git", "add", "-A"], repo)
     assert run_env(repo, ["git", "commit", "-qm", "add C-099"], CLAIMS_PYTHON=sys.executable).returncode == 0
@@ -1071,21 +1092,20 @@ def test_p1_2_metric_keys_snapshot_and_check_diagnostics(repo):
 
 def test_p1_3_decision_kind_dvc_coverage_and_archive_reset(repo):
     """P1-3: D-nnn 决策语义与下游依赖、RESEARCH.md DVC 覆盖行、archive-reset 高水位防编号冲突。"""
-    write(repo / "claims/D-001.md",
-          "---\nid: D-001\nstatement: 统一使用 L2 损失\nscope: 全实验\ndepends_on: []\nevidence: []\n---\n")
-    claim(repo, "C-025", deps=["D-001"])
+    decision(repo, "D-002", basis="external", source="IEEE Std", scope="全实验")
+    claim(repo, "C-025", deps=["D-002"])
     assert claims(repo, "check").returncode == 0
-    assert "# D-001（决策）" in claims(repo, "show", "D-001", "--no-stale").stdout
+    assert "# D-002（决策）" in claims(repo, "show", "D-002", "--no-stale").stdout
     assert "# C-025（已支撑）" in claims(repo, "show", "C-025", "--no-stale").stdout
-    assert "D-001  决策" in claims(repo, "ls", "--kind", "D", "--no-stale").stdout
+    assert "D-002  决策" in claims(repo, "ls", "--kind", "D", "--no-stale").stdout
 
     assert claims(repo, "index").returncode == 0
     head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
     full = (repo / "RESEARCH_ALL.md").read_text(encoding="utf-8")
-    assert "决策 1 条" in head and "DVC 覆盖: 已引用 1 / 已锁定 2 个 stage" in head, head
-    assert "## 决策" in full and "| D-001 | 决策 |" in full, full
+    assert "决策 2 条" in head and "DVC 覆盖: 已引用 1 / 已锁定 2 个 stage" in head, head
+    assert "## 决策与前提（D-）" in full and "| D-002 | 外部背书 | 决策 |" in full, full
 
-    # archive-reset 迁移活跃条目并记录水位 A=1, C=25, D=1，新建不复用旧编号
+    # archive-reset 迁移活跃条目并记录水位 D=2, C=25, Q=0，新建不复用旧编号
     r_ar = claims(repo, "archive-reset", "_archive/phase1")
     assert r_ar.returncode == 0, r_ar.stdout + r_ar.stderr
     assert (repo / "_archive/phase1/claims/C-025.md").exists()
@@ -1095,6 +1115,8 @@ def test_p1_3_decision_kind_dvc_coverage_and_archive_reset(repo):
 
     r_new = claims(repo, "new", "--kind", "C", "--statement", "归档后新结论")
     assert r_new.returncode == 0 and "C-026" in r_new.stdout and (repo / "claims/C-026.md").exists()
+    r_new_d = claims(repo, "new", "--kind", "D", "--basis", "external", "--source", "Std", "--statement", "归档后新决策")
+    assert r_new_d.returncode == 0 and "D-003" in r_new_d.stdout and (repo / "claims/D-003.md").exists()
     r_dup = claims(repo, "new", "--kind", "C", "--id", "C-010", "--statement", "复用旧号应失败")
     assert r_dup.returncode == 1 and "历史水位" in r_dup.stderr
 
@@ -1103,7 +1125,7 @@ def test_p1_4_lifecycle_new_supersede_sync_values_and_impact(repo):
     """P1-4: new / supersede / sync-values (预演与 --apply) / impact (紧凑、--verbose、--max-depth)。"""
     # 1) new 生成合规文件且自动越过现有最大号 C-020 -> C-021
     r_new = claims(repo, "new", "--kind", "C", "--statement", "新结论", "--scope", "case39",
-                   "--depends-on", "A-001:沿用前提",
+                   "--depends-on", "D-001:沿用前提",
                    "--evidence", "exp14:results/exp14/metrics.json:summary.median_ratio:0.82")
     assert r_new.returncode == 0 and (repo / "claims/C-021.md").exists(), r_new.stdout + r_new.stderr
     assert claims(repo, "check").returncode == 0
@@ -1147,13 +1169,13 @@ def test_p1_5_p1_6_find_root_fallback_root_flags_and_uv_help(tmp_path):
     """P1-5 & P1-6: 非 git 父目录调用子仓脚本自动回退 find_root()、-C/--root 前置与后置均有效、uv run --help 走锁文件正常。"""
     parent = tmp_path / "non_git_workspace"
     sub = mini_repo(parent / "subproject")
-    claim(sub, "A-001")
+    decision(sub, "D-001")
     commit_all(sub, "init sub")
 
     # 从无 .git 也无 claims/ 的父目录直接调用 subproject/tools/claims.py
     r_fb = subprocess.run([sys.executable, str(sub / "tools/claims.py"), "check"],
                           cwd=parent, capture_output=True, text=True)
-    assert r_fb.returncode == 0 and "共 1 条（前提 1" in r_fb.stdout, r_fb.stdout + r_fb.stderr
+    assert r_fb.returncode == 0 and "共 1 条（决策 1" in r_fb.stdout, r_fb.stdout + r_fb.stderr
 
     # -C / --root 放在子命令前或后均可
     r_pre = subprocess.run([sys.executable, str(SCRIPT), "-C", str(sub), "check"],
@@ -1163,11 +1185,19 @@ def test_p1_5_p1_6_find_root_fallback_root_flags_and_uv_help(tmp_path):
     assert r_pre.returncode == 0 and "共 1 条" in r_pre.stdout, r_pre.stdout + r_pre.stderr
     assert r_post.returncode == 0 and "共 1 条" in r_post.stdout, r_post.stdout + r_post.stderr
 
-    # P1-6: uv run -p 3.13 template/tools/claims.py --help 兼容现有 claims.py.lock
+    # P1-6: uv run -p 3.13 template/tools/claims.py --help 及全部子命令 --help 均正常渲染
+    for subcmd in (
+        "check", "trace", "impact", "stale", "index", "show", "ls", "recent",
+        "new", "resolve", "supersede", "sync-values", "archive-reset", "runinfo",
+        "accept", "accept-lock", "attest-compat", "hook", "jobs", "wait", "export", "import",
+    ):
+        rh = subprocess.run([sys.executable, str(SCRIPT), subcmd, "--help"],
+                            cwd=KIT, capture_output=True, text=True)
+        assert rh.returncode == 0, (subcmd, rh.stderr)
     if shutil.which("uv"):
         r_uv = subprocess.run(["uv", "run", "-p", "3.13", str(SCRIPT), "--help"],
                               cwd=KIT, capture_output=True, text=True)
-        assert r_uv.returncode == 0 and "accept-lock" in r_uv.stdout and "attest-compat" in r_uv.stdout, r_uv.stderr
+        assert r_uv.returncode == 0 and "trace" in r_uv.stdout and "resolve" in r_uv.stdout and "accept-lock" in r_uv.stdout, r_uv.stderr
 
 
 def test_check_skips_live_metric_key_for_inactive_claims(repo):
@@ -1286,3 +1316,282 @@ def test_fast_mode_dvc_add_interpolation_yaml12_and_small_dir_deps(repo):
     edit(repo / "params.yaml", "flag: true", "flag: 1")
     r_fast_bool = claims(repo, "stale", "--fast")
     assert r_fast_bool.returncode == 1 and "params.yaml:volt modified" in r_fast_bool.stdout, r_fast_bool.stdout
+
+
+# ============================================================================
+# v2 升级测试（纯体系三：D-.basis / Q- Defeater / 论文禁 work/ 门禁 / trace AST）
+# ============================================================================
+
+
+def test_v2_rejects_retired_a_prefix_and_enforces_d_basis(repo):
+    """v2 退役 A- 编号，强校验 D-.basis 三选一及 assumed 染色暴露与可选体检证据降级。"""
+    # 1) A-001 报错
+    write(repo / "claims/A-001.md", "---\nid: A-001\nstatement: 旧前提\ndepends_on: []\nevidence: []\n---\n")
+    r_a = claims(repo, "check")
+    assert r_a.returncode == 1 and "v2 仅支持 D-（决策/前提）、C-（结论）、Q-（质疑/反证）" in r_a.stdout, r_a.stdout
+    (repo / "claims/A-001.md").unlink()
+
+    # 2) D- 缺 basis / external 缺 source / empirical 缺证据或依赖
+    write(repo / "claims/D-010.md", "---\nid: D-010\nstatement: 缺 basis\ndepends_on: []\nevidence: []\n---\n")
+    decision(repo, "D-011", basis="external", source="")
+    decision(repo, "D-012", basis="empirical", source="")
+    r_bad = claims(repo, "check")
+    assert r_bad.returncode == 1
+    for msg in (
+        "D-010: D- 必须写 basis",
+        "D-011: basis=external 必须提供 source",
+        "D-012: basis=empirical 必须提供 evidence 或 depends_on",
+    ):
+        assert msg in r_bad.stdout, (msg, r_bad.stdout)
+
+    # 清理无效测试条目，改为合法 empirical 与 assumed
+    (repo / "claims/D-010.md").unlink()
+    decision(repo, "D-011", basis="external", source="Kundur 1994 Ch.12")
+    decision(repo, "D-012", basis="empirical", source="", stage="exp14", value="0.82")
+    # assumed 缺 scope 与正文 -> 告警；写明边界 -> 0 告警
+    write(repo / "claims/D-013.md", "---\nid: D-013\nbasis: assumed\nstatement: 分母线负荷均分\ndepends_on: []\nevidence: []\n---\n")
+    r_warn = claims(repo, "check")
+    assert r_warn.returncode == 0 and "D-013: basis=assumed 建议在 scope 或正文写明适用边界" in r_warn.stdout, r_warn.stdout
+
+    # 给 D-013 补边界与可选体检证据，下游 C-050 应染成「有条件支撑」并在 RESEARCH.md 曝光
+    decision(repo, "D-013", basis="assumed", source="", scope="仅 case39 静态断面", stage="exp14", value="0.82")
+    claim(repo, "C-050", deps=["D-013"])
+    assert claims(repo, "check", "--strict").returncode == 0
+    assert "# D-013（暂定假设）" in claims(repo, "show", "D-013").stdout
+    out_c50 = claims(repo, "show", "C-050").stdout
+    assert "# C-050（有条件支撑：依赖暂定假设 D-013）" in out_c50, out_c50
+    assert "风险染色：暂定假设 D-013" in out_c50, out_c50
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "## 假设与残余风险暴露" in head
+    assert "- 暂定假设 D-013（影响 1 条结论）：D-013 的陈述 [边界: 仅 case39 静态断面]" in head, head
+    assert "有条件支撑 1" in head, head
+
+    # D-013 挂的体检证据过期 -> D-013 与下游 C-050 退化为待验证
+    edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.3')
+    assert "# D-013（待验证：证据过期或数值已变" in claims(repo, "show", "D-013").stdout
+    assert "# C-050（待验证：依赖的 D-013 未支撑）" in claims(repo, "show", "C-050").stdout
+
+    # new --kind D 必须指定 --basis
+    assert claims(repo, "new", "--kind", "D", "--statement", "无 basis").returncode == 1
+    assert claims(repo, "new", "--kind", "D", "--basis", "external", "--source", "IEEE 2020", "--statement", "标准口径").returncode == 0
+
+
+def test_v2_question_defeater_lifecycle_and_auto_reopen(repo):
+    """v2 Q- 独立质疑全生命周期：open 阻断传导、impact、resolve、证据/依据失效自动重开、residual_risk 染色、校验拦截。"""
+    # 1) 新建 open 质疑挂载到 C-009
+    r_newq = claims(repo, "new", "--kind", "Q", "--target", "C-009", "--statement", "样本覆盖是否足够")
+    assert r_newq.returncode == 0 and (repo / "claims/Q-001.md").exists(), r_newq.stdout + r_newq.stderr
+
+    # C-009 及其下游 C-012 / C-015 全部受质疑；无关的 C-020 不受影响
+    assert "# C-009（受质疑：存在未决质疑 Q-001）" in claims(repo, "show", "C-009").stdout
+    assert "# C-012（受质疑：依赖的 C-009（Q-001） 受质疑）" in claims(repo, "show", "C-012").stdout
+    assert "# C-015（受质疑：" in claims(repo, "show", "C-015").stdout
+    assert "# C-020（已支撑）" in claims(repo, "show", "C-020").stdout
+
+    # check 普通模式 0 错，--strict 因未决质疑返回 1
+    assert claims(repo, "check").returncode == 0
+    r_st = claims(repo, "check", "--strict")
+    assert r_st.returncode == 1 and "未决质疑：Q-001" in r_st.stdout and "受质疑：C-009、C-012、C-015" in r_st.stdout, r_st.stdout
+
+    # RESEARCH.md 置顶未决质疑与受质疑条目
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "- 未决质疑：Q-001（目标 C-009）：样本覆盖是否足够" in head, head
+    assert "- 受质疑：C-009（存在未决质疑 Q-001）" in head, head
+    assert "受质疑 3" in head and "未决 1" in head, head
+
+    # impact Q-001 反向追踪所有受影响下游且不改动文件
+    before = digest(repo / "claims")
+    r_imp = claims(repo, "impact", "Q-001")
+    assert r_imp.returncode == 0 and "C-009" in r_imp.stdout and "C-015 → C-012 → C-009 → Q-001" in r_imp.stdout, r_imp.stdout
+    assert digest(repo / "claims") == before
+
+    # 2) resolve --status resolved 必须带依据
+    assert claims(repo, "resolve", "Q-001", "--status", "resolved").returncode == 1
+    claim(repo, "C-030", stage="exp14", value="0.82")
+    r_res = claims(repo, "resolve", "Q-001", "--status", "resolved", "--resolved-by", "C-030")
+    assert r_res.returncode == 0, r_res.stdout + r_res.stderr
+    assert "# Q-001（已解决）" in claims(repo, "show", "Q-001").stdout
+    assert "# C-009（已支撑）" in claims(repo, "show", "C-009").stdout
+    assert "# C-015（已支撑）" in claims(repo, "show", "C-015").stdout
+    assert claims(repo, "check", "--strict").returncode == 0
+
+    # 3) 自动重开 #1：解决依据 C-030 被撤回 -> Q-001 自动重开，下游自动重新受质疑
+    set_status(repo, "C-030", "retracted")
+    out_q1 = claims(repo, "show", "Q-001").stdout
+    assert "# Q-001（未决质疑：解决依据未满足：C-030(已撤回)）" in out_q1, out_q1
+    assert "# C-009（受质疑：存在未决质疑 Q-001）" in claims(repo, "show", "C-009").stdout
+    assert "# C-012（受质疑：" in claims(repo, "show", "C-012").stdout
+
+    # 4) 转为 residual_risk：解除受质疑，下游转为「有条件支撑」并在首页风险区曝光
+    assert claims(repo, "resolve", "Q-001", "--status", "residual_risk").returncode == 0
+    assert "# Q-001（残余风险）" in claims(repo, "show", "Q-001").stdout
+    assert "# C-009（有条件支撑：含残余风险 Q-001）" in claims(repo, "show", "C-009").stdout
+    assert "# C-015（有条件支撑：含残余风险 Q-001）" in claims(repo, "show", "C-015").stdout
+    assert claims(repo, "index").returncode == 0
+    head2 = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "- 残余风险 Q-001（涉及 C-009）：样本覆盖是否足够" in head2, head2
+
+    # 5) 自动重开 #2：凭 DVC evidence 解决的 Q-002，当证据过期时自动重开
+    question(repo, "Q-002", ["C-020"], status="resolved", stage="exp14", value="0.82")
+    assert "# Q-002（已解决）" in claims(repo, "show", "Q-002").stdout
+    assert "# C-020（已支撑）" in claims(repo, "show", "C-020").stdout
+    edit(repo / "code/prep.py", '"scale": 1.0', '"scale": 1.4')
+    assert "# Q-002（未决质疑：解决证据已过期或数值已变" in claims(repo, "show", "Q-002").stdout
+    assert "# C-020（受质疑：存在未决质疑 Q-002）" in claims(repo, "show", "C-020").stdout
+
+    # 6) check 拦截非法 Q- 配置（Q- 写进 depends_on、缺 targets、resolved 无依据、非法 resolved_by）
+    claim(repo, "C-090", deps=["Q-001"])
+    write(repo / "claims/Q-003.md", "---\nid: Q-003\nstatus: resolved\nstatement: 缺目标无依据\ntargets: []\nevidence: []\n---\n")
+    question(repo, "Q-004", ["C-999"], status="resolved", resolved_by=["not_a_commit_or_id"])
+    r_err = claims(repo, "check")
+    assert r_err.returncode == 1
+    for expected in (
+        "C-090: 不能把质疑 Q-001 写进 depends_on",
+        "Q-003: Q- 必须提供非空列表 targets",
+        "Q-003: status=resolved 必须提供 evidence 或 resolved_by",
+        "Q-004: targets 中的 C-999 不存在",
+        "Q-004: resolved_by 中的「not_a_commit_or_id」既不是现有条目编号，也不是 7–40 位提交哈希",
+    ):
+        assert expected in r_err.stdout, (expected, r_err.stdout)
+
+
+def test_v2_bridge_propagates_challenged_and_taints(pair):
+    """v2 跨仓 Bridge 穿透传导上游 assumed 染色、open Q- 受质疑阻断与 residual_risk 残余风险。"""
+    up, down, pin = pair
+    # 上游新增 assumed 决策与受其染色的结论 C-005
+    decision(up, "D-002", basis="assumed", source="", scope="上游边界")
+    claim(up, "C-005", deps=["D-002"])
+    pin2 = commit_all(up, "add assumed D-002 and C-005")
+    ext_claim(down, "C-020", "p31a:C-005", pin2)
+    commit_all(down, "pin C-005")
+
+    out_c20 = claims(down, "show", "C-020").stdout
+    assert "# C-020（有条件支撑：依赖暂定假设 p31a:D-002）" in out_c20, out_c20
+    assert f"p31a:C-005（上游有条件支撑，锁定 {pin2[:8]}）" in out_c20, out_c20
+
+    # 上游对已锁定的 C-001 新增独立 Q-001（未改动 C-001.md），下游 C-010/C-011 立即受质疑
+    question(up, "Q-001", ["C-001"], status="open")
+    out_c10 = claims(down, "show", "C-010").stdout
+    assert "# C-010（受质疑：依赖的 p31a:C-001（存在未决质疑 Q-001） 受质疑）" in out_c10, out_c10
+    assert "上游受质疑" in out_c10, out_c10
+    assert "# C-011（受质疑：" in claims(down, "show", "C-011").stdout
+
+    # 上游将 Q-001 转为 residual_risk -> 下游 C-010/C-011 自动解除受质疑并染上 p31a:Q-001
+    assert claims(up, "resolve", "Q-001", "--status", "residual_risk").returncode == 0
+    assert "# C-010（有条件支撑：含残余风险 p31a:Q-001）" in claims(down, "show", "C-010").stdout
+    assert "# C-011（有条件支撑：含残余风险 p31a:Q-001）" in claims(down, "show", "C-011").stdout
+
+
+def test_v2_paper_auto_gate_blocks_work_and_allows_exploratory(repo):
+    """v2 论文自动门禁：未进论文的探索结论可自由引用 work/；一旦被 paper/ 引用即自动拦截，且不受无关 Q- 兄弟目标误伤。"""
+    write(repo / "work/probe.py", 'import json, os\nos.makedirs("work/out", exist_ok=True)\njson.dump({"v": 1}, open("work/out/m.json", "w"))\n')
+    sh(DVC + ["stage", "add", "-q", "-n", "probe_work", "-d", "work/probe.py",
+              "-M", "work/out/m.json", "python3 work/probe.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "probe_work"], repo)
+
+    # 1) 未进论文的探索结论 C-080 指向 work/ -> 放行
+    write(repo / "claims/C-080.md",
+          "---\nid: C-080\nstatement: 探索性试算\ndepends_on: []\nevidence:\n"
+          "  - stage: probe_work\n    metric: work/out/m.json:v\n    value: \"1\"\n---\n")
+    # 即使有 Q-010 同时指向进论文的 C-009 和探索区的 C-080，也不得把 C-080 的 work/ 误算到 C-009 头上
+    question(repo, "Q-010", ["C-009", "C-080"], status="open")
+    assert claims(repo, "check").returncode == 0
+
+    # 2) 一旦下游 C-081 通过 paper: 或 .tex %C-081 进论文，自动报错拦截 work/
+    claim(repo, "C-081", deps=["C-080"], extra='paper: "Sec 4.2"\n')
+    r_blk = claims(repo, "check")
+    assert r_blk.returncode == 1
+    assert "论文引用的 C-081 关联了排除探索路径（work/" in r_blk.stdout, r_blk.stdout
+    assert "C-009 关联了排除探索路径" not in r_blk.stdout, r_blk.stdout
+
+    # 3) 上游 D- 的 refs 指向 work/ 且被论文结论依赖时同样拦截
+    (repo / "claims/C-081.md").unlink()
+    decision(repo, "D-080", basis="assumed", source="", scope="边界", extra='refs:\n  - "work/probe.py"\n')
+    claim(repo, "C-082", deps=["D-080"])
+    write(repo / "paper/extra.tex", "正文引用。 %C-082\n")
+    r_blk2 = claims(repo, "check")
+    assert r_blk2.returncode == 1 and "论文引用的 C-082 关联了排除探索路径（work/probe.py）" in r_blk2.stdout, r_blk2.stdout
+
+
+def test_v2_scope_block_and_trace_ast_reverse_extraction(repo):
+    """v2 RESEARCH.md 顶部范围边界块 + claims.py trace 全景自动抽离（DVC DAG + Python AST 常量/调用图 + .m 回退 + 覆盖对账 + 失效 refs）。"""
+    write(repo / "claims/_config.yaml", (
+        "project_scope: \"仅研究静态 N-1 安全边界计算，不含暂态机电仿真\"\n"
+        "out_of_scope:\n"
+        "  - \"暂态功角稳定\"\n"
+        "  - \"通信延时建模\"\n"
+    ))
+    write(repo / "params.yaml", "model:\n  tol: 0.005\n")
+    write(repo / "code/math_lib.py", (
+        "def compute_margin(x):\n"
+        "    for i in range(5):\n"
+        "        pass\n"
+        "    scale = 0.73\n"
+        "    offset = -2.5\n"
+        "    return round(x * scale + offset + 1 + 0.5, 4)\n\n"
+        "def helper_unused():\n"
+        "    return 999.9\n"
+    ))
+    write(repo / "code/pipeline.py", (
+        "import json, os\n"
+        "from math_lib import compute_margin\n\n"
+        "def parse_args():\n"
+        "    return None\n\n"
+        "def main():\n"
+        "    parse_args()\n"
+        "    v = compute_margin(10)\n"
+        "    os.makedirs('results/pipe', exist_ok=True)\n"
+        "    json.dump({'margin': v}, open('results/pipe/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ))
+    write(repo / "code/legacy.m", "function y = calc_bus_split(x)\n  y = x * 0.5;\nend\n")
+    sh(DVC + ["stage", "add", "-q", "-n", "s_pipe", "-d", "code/pipeline.py", "-d", "code/math_lib.py",
+              "-d", "code/legacy.m", "-p", "model.tol", "-M", "results/pipe/m.json",
+              "python3 code/pipeline.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_pipe"], repo)
+    write(repo / "claims/C-060.md",
+          "---\nid: C-060\nstatement: 管道裕度结论\nscope: case39\npaper: Sec 4\n"
+          "depends_on: []\nevidence:\n"
+          "  - stage: s_pipe\n    metric: results/pipe/m.json:margin\n    value: \"6.3\"\n---\n")
+
+    # 1) RESEARCH.md 顶部渲染「研究范围边界」
+    assert claims(repo, "index").returncode == 0
+    head = (repo / "RESEARCH.md").read_text(encoding="utf-8")
+    assert "## 研究范围边界" in head and "仅研究静态 N-1 安全边界计算" in head and "暂态功角稳定；通信延时建模" in head, head
+    assert head.index("## 研究范围边界") < head.index("## 待处理")
+
+    # 2) trace C-060：默认折叠无常量杂役函数、抽离非平凡常量（且 -2.5 不重复出 2.5）、标出未覆盖缺口、支持 .m 回退
+    r_tr = claims(repo, "trace", "C-060")
+    assert r_tr.returncode == 0, r_tr.stdout + r_tr.stderr
+    out = r_tr.stdout
+    assert "核心范围：仅研究静态 N-1 安全边界计算" in out, out
+    assert "[s_pipe]" in out and "⚠ 流程无 D- 依据（待复审）" in out, out
+    assert "`code/math_lib.py::compute_margin`" in out and "0.73, -2.5" in out, out
+    assert ", 2.5]" not in out and "helper_unused" not in out, out
+    assert "`code/pipeline.py::main`" not in out and "`code/pipeline.py::parse_args`" not in out, out
+    assert "`code/legacy.m::calc_bus_split`" in out and "非 Python 脚本" in out, out
+    assert "参数 `params.yaml:model.tol` = `0.005`" in out, out
+    assert "⚠ 函数无 D- 覆盖（待复审）" in out, out
+
+    # 3) --all-funcs 展开被折叠的 main / parse_args
+    r_all = claims(repo, "trace", "C-060", "--all-funcs")
+    assert r_all.returncode == 0 and "`code/pipeline.py::main`" in r_all.stdout and "`code/pipeline.py::parse_args`" in r_all.stdout, r_all.stdout
+
+    # 4) 补挂 D-060 的 stages 与 refs（含一条故意写错的失效 ref）并用 --paper 复审对账
+    decision(repo, "D-060", basis="assumed", source="", scope="仅 case39",
+             extra='stages:\n  - s_pipe\nrefs:\n  - "code/math_lib.py::compute_margin"\n  - "code/math_lib.py::ghost_fn"\n')
+    write(repo / "claims/C-060.md",
+          "---\nid: C-060\nstatement: 管道裕度结论\nscope: case39\npaper: Sec 4\n"
+          "depends_on:\n  - id: D-060\n    why: 采用该裕度公式\nevidence:\n"
+          "  - stage: s_pipe\n    metric: results/pipe/m.json:margin\n    value: \"6.3\"\n---\n")
+    r_paper = claims(repo, "trace", "--paper")
+    assert r_paper.returncode == 0, r_paper.stdout + r_paper.stderr
+    pout = r_paper.stdout
+    assert "D-060[assumed ✓]" in pout, pout
+    assert "✓ D-060[assumed]" in pout, pout
+    assert "⚠ 暂定假设 D-060：D-060 的陈述 [边界: 仅 case39]" in pout, pout
+    assert "D-060 的 refs 失效：`code/math_lib.py::ghost_fn` 不存在" in pout, pout
+

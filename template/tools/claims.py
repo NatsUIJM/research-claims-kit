@@ -3,17 +3,19 @@
 # requires-python = ">=3.10"
 # dependencies = ["pyyaml>=6", "dvc>=3.50,<4"]
 # ///
-"""结论台账：检查格式、反查依赖、找过期证据、登记远端结果、生成索引、外部改稿进出、作业状态。
+"""结论台账 v2（纯体系三：GSN / ISO 15026-2 / Assurance 2.0）：检查格式、反查依赖、纵向抽离、找过期证据、登记远端结果、生成索引、外部改稿进出、作业状态。
 
 在研究仓库根目录运行（脚本头部已声明 PEP 723 依赖）：
   uv run -p 3.13 tools/claims.py check [--strict]
+  uv run -p 3.13 tools/claims.py trace [ids...] [--paper] [--no-stale] [--fast] [--all-funcs]
   uv run -p 3.13 tools/claims.py impact C-009 [--verbose] [--max-depth N]
   uv run -p 3.13 tools/claims.py stale [--fast] [--verbose]
   uv run -p 3.13 tools/claims.py index [--no-stale] [--fast]
   uv run -p 3.13 tools/claims.py show C-012 [--no-stale] [--fast]
   uv run -p 3.13 tools/claims.py ls [--status 待验证] [--kind C]
   uv run -p 3.13 tools/claims.py recent [-n 20]
-  uv run -p 3.13 tools/claims.py new --kind C --statement "..."
+  uv run -p 3.13 tools/claims.py new --kind D|C|Q --statement "..." [--basis external|empirical|assumed]
+  uv run -p 3.13 tools/claims.py resolve Q-001 --status resolved|residual_risk [--resolved-by ID ...]
   uv run -p 3.13 tools/claims.py supersede C-009 C-021
   uv run -p 3.13 tools/claims.py sync-values [ids...] [--apply]
   uv run -p 3.13 tools/claims.py archive-reset _archive/v1
@@ -27,12 +29,14 @@
   uv run -p 3.13 tools/claims.py export out/paper.zip [--tag name]
   uv run -p 3.13 tools/claims.py import 改过的包.zip [--base ref] [--note text]
 
+三类节点：D-（决策/前提，必填 basis: external|empirical|assumed）、C-（结论）、Q-（独立质疑/反证）。
 跨仓库：depends_on 可写 `id: 别名:C-012` 加 `commit: "十六进制提交号"`，别名在 claims/_links.yaml 登记。
-结论的「已支撑 / 待验证」由工具按证据与依赖自动计算，不手写。
+结论的「已支撑 / 有条件支撑 / 受质疑 / 待验证」由工具按证据、依赖与质疑自动计算，不手写。
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import hashlib
 import importlib.util
@@ -40,6 +44,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -146,29 +151,47 @@ STRENGTH_ZH = (
     "无法", "不能", "不会", "总是", "从不", "上限", "下限", "可能", "表明",
 )
 
-ID_RE = re.compile(r"^[ACD]-\d{3,}$")
-TAG_RE = re.compile(r"(?<![A-Za-z0-9-])[ACD]-\d{3,}(?!\d)")
-EXT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*):([ACD]-\d{3,})$")
+ID_RE = re.compile(r"^[DCQ]-\d{3,}$")
+TAG_RE = re.compile(r"(?<![A-Za-z0-9-])[DCQ]-\d{3,}(?!\d)")
+EXT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*):([DCQ]-\d{3,})$")
 HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 COMMENT_RE = re.compile(r"(?<!\\)(?:\\\\)*%(.*)$")
 SECTION_RE = re.compile(r"\\(?:part|chapter|(?:sub)*section|paragraph)\*?(?:\[[^\]]*\])?\{([^}]*)\}")
 NUMBER_RE = re.compile(r"(?<![A-Za-z\d.])(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*\\?%)?")
 
+BASES = ("external", "empirical", "assumed")
+BASIS_CN = {
+    "external": "外部背书",
+    "empirical": "实证选定",
+    "assumed": "暂定假设",
+}
 STATUSES = ("proposed", "supported", "retracted", "superseded")
+Q_STATUSES = ("open", "resolved", "residual_risk", "retracted", "superseded")
 INACTIVE = ("retracted", "superseded")
-VALID_DEP_STATES = ("supported", "premise", "decision")
+VALID_DEP_STATES = ("supported", "conditional", "decision", "decision_assumed")
 STATUS_CN = {
     "proposed": "待验证",
     "supported": "已支撑",
+    "conditional": "有条件支撑",
+    "challenged": "受质疑",
     "retracted": "已撤回",
     "superseded": "已被替代",
-    "premise": "前提",
     "decision": "决策",
+    "decision_assumed": "暂定假设",
+    "open": "未决质疑",
+    "resolved": "已解决",
+    "residual_risk": "残余风险",
 }
 ALLOWED_META_KEYS = frozenset({
-    "id", "kind", "status", "statement", "scope", "depends_on", "evidence",
-    "paper", "supersedes", "created", "updated", "tags", "note",
+    "id", "kind", "status", "statement", "scope",
+    "basis", "source", "stages", "refs",
+    "targets", "resolved_by",
+    "depends_on", "evidence", "paper", "supersedes",
+    "created", "updated", "tags", "note",
 })
+EXCLUDED_PATHS = ["work"]
+TRACE_IGNORE_FUNCS = ["main", "parse_args", "_build_parser"]
+TRIVIAL_CONSTANTS = frozenset({-1, 0, 1, 2, -1.0, 0.0, 1.0, 2.0, 0.5, 100, 100.0})
 SKIP_HASH_DIRS = frozenset({"__pycache__", ".git", ".dvc"})
 SKIP_HASH_SUFFIXES = (".pyc", ".pyo")
 SKIP_HASH_NAMES = frozenset({".DS_Store"})
@@ -209,6 +232,11 @@ class Config:
         remote_only_ok: bool = REMOTE_ONLY_OK,
         aggregate_stage_warn_threshold: int = AGGREGATE_STAGE_WARN_THRESHOLD,
         jobs: JobsConfig | None = None,
+        project_scope: str = "",
+        out_of_scope: list[str] | None = None,
+        excluded_paths: list[str] | None = None,
+        trace_ignore_funcs: list[str] | None = None,
+        trace_ignore_paths: list[str] | None = None,
     ):
         self.claims_dir = claims_dir
         self.paper_dir = paper_dir
@@ -218,6 +246,13 @@ class Config:
         self.remote_only_ok = remote_only_ok
         self.aggregate_stage_warn_threshold = aggregate_stage_warn_threshold
         self.jobs = jobs if jobs is not None else JobsConfig()
+        self.project_scope = project_scope
+        self.out_of_scope = list(out_of_scope) if out_of_scope is not None else []
+        self.excluded_paths = list(EXCLUDED_PATHS) if excluded_paths is None else list(excluded_paths)
+        self.trace_ignore_funcs = (
+            list(TRACE_IGNORE_FUNCS) if trace_ignore_funcs is None else list(trace_ignore_funcs)
+        )
+        self.trace_ignore_paths = list(trace_ignore_paths) if trace_ignore_paths is not None else []
 
     @property
     def paper_glob(self) -> str:
@@ -269,6 +304,16 @@ def load_config(root: Path, warnings: list[str] | None = None) -> Config:
         cfg.remote_only_ok = raw["remote_only_ok"]
     if isinstance(raw.get("aggregate_stage_warn_threshold"), int) and raw["aggregate_stage_warn_threshold"] > 0:
         cfg.aggregate_stage_warn_threshold = raw["aggregate_stage_warn_threshold"]
+    if isinstance(raw.get("project_scope"), str):
+        cfg.project_scope = " ".join(raw["project_scope"].split())
+    if isinstance(raw.get("out_of_scope"), list):
+        cfg.out_of_scope = [" ".join(str(x).split()) for x in raw["out_of_scope"] if str(x).strip()]
+    if isinstance(raw.get("excluded_paths"), list):
+        cfg.excluded_paths = [norm_rel(str(x)) for x in raw["excluded_paths"] if str(x).strip()]
+    if isinstance(raw.get("trace_ignore_funcs"), list):
+        cfg.trace_ignore_funcs = [str(x).strip() for x in raw["trace_ignore_funcs"] if str(x).strip()]
+    if isinstance(raw.get("trace_ignore_paths"), list):
+        cfg.trace_ignore_paths = [norm_rel(str(x)) for x in raw["trace_ignore_paths"] if str(x).strip()]
 
     jraw = raw.get("jobs")
     if isinstance(jraw, dict):
@@ -471,11 +516,22 @@ def find_root() -> Path:
 # 3. 结论模型、加载与论文标注
 # ============================================================================
 
+def _str_list(val) -> list[str]:
+    if val is None or val == "":
+        return []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    s = str(val).strip()
+    return [s] if s else []
+
+
 class Claim:
     def __init__(self, cid: str, path: Path, meta: dict, body: str):
         self.id, self.path, self.meta, self.body = cid, path, meta, body
         self.computed: tuple[str, str] | None = None
         self.badges: dict[str, set[str]] = {}  # stage -> {"远端缓存", "回归等价豁免"}
+        self.taints: dict[str, set[str]] = {"assumed": set(), "residual_risk": set()}
+        self.open_questions: set[str] = set()
 
     @property
     def kind(self) -> str:
@@ -483,7 +539,35 @@ class Claim:
 
     @property
     def status(self) -> str:
-        return str(self.meta.get("status") or "")
+        return str(self.meta.get("status") or "").strip()
+
+    @property
+    def q_status(self) -> str:
+        return self.status or "open"
+
+    @property
+    def basis(self) -> str:
+        return str(self.meta.get("basis") or "").strip()
+
+    @property
+    def sources(self) -> list[str]:
+        return _str_list(self.meta.get("source"))
+
+    @property
+    def declared_stages(self) -> list[str]:
+        return _str_list(self.meta.get("stages"))
+
+    @property
+    def refs(self) -> list[str]:
+        return _str_list(self.meta.get("refs"))
+
+    @property
+    def targets(self) -> list[str]:
+        return _str_list(self.meta.get("targets"))
+
+    @property
+    def resolved_by(self) -> list[str]:
+        return _str_list(self.meta.get("resolved_by"))
 
     @property
     def active(self) -> bool:
@@ -491,7 +575,7 @@ class Claim:
 
     @property
     def label(self) -> str:
-        st = self.computed[0] if self.computed else self.status
+        st = self.computed[0] if self.computed else (self.q_status if self.kind == "Q" else self.status)
         return STATUS_CN.get(st, st or "未计算")
 
     @property
@@ -553,7 +637,9 @@ def load_claims(root: Path, errors: list[str], cfg: Config | None = None) -> dic
             continue
         cid = str(meta.get("id") or "").strip()
         if not ID_RE.match(cid):
-            errors.append(f"{rel}: 编号「{cid}」不合格，应为 C-012、A-003 或 D-001 这种形式")
+            errors.append(
+                f"{rel}: 编号「{cid}」不合格，v2 仅支持 D-（决策/前提）、C-（结论）、Q-（质疑/反证）"
+            )
             continue
         if cid != p.stem:
             errors.append(f"{rel}: 编号 {cid} 与文件名不一致")
@@ -651,30 +737,45 @@ def find_cycles(claims: dict[str, Claim]) -> list[list[str]]:
 
 
 def local_dep_closure(claims: dict[str, Claim], seeds: Iterable[str]) -> set[str]:
-    """给定一组结论编号，返回其在本仓库内沿 depends_on 可达的全部上游结论（含自身）。"""
+    """给定一组条目编号，返回本仓库内沿 depends_on（及挂载其上的 Q- 质疑与 resolved_by）可达的审计闭包。"""
+    seed_set = set(seeds)
     seen: set[str] = set()
     q: deque[str] = deque()
-    for s in seeds:
-        if s in claims and s not in seen:
-            seen.add(s)
-            q.append(s)
+
+    def _push(x: str) -> None:
+        if x in claims and x not in seen:
+            seen.add(x)
+            q.append(x)
+
+    for s in seed_set:
+        _push(s)
     while q:
         cid = q.popleft()
-        for d in claims[cid].deps:
-            did = str(d["id"])
-            if did in claims and did not in seen:
-                seen.add(did)
-                q.append(did)
+        c = claims[cid]
+        for d in c.deps:
+            _push(str(d["id"]))
+        if c.kind == "Q":
+            for r in c.resolved_by:
+                _push(r)
+            if cid in seed_set:
+                for t in c.targets:
+                    _push(t)
+        # 凡指向当前节点的活跃 Q- 质疑一并拉入闭包，确保 show/trace 不漏检
+        for qc in claims.values():
+            if qc.kind == "Q" and qc.active and cid in qc.targets:
+                _push(qc.id)
     return seen
 
 
 def local_down(claims: dict[str, Claim], seed: str) -> set[str]:
-    """seed 与本仓库内沿 depends_on 反向能到的全部结论。"""
+    """seed 与本仓库内沿 depends_on（若 seed 为 Q- 则从其 targets 出发）反向能到的全部结论。"""
     rev: dict[str, list[str]] = {}
     for c in claims.values():
         for d in c.deps:
             rev.setdefault(str(d["id"]), []).append(c.id)
-    seen, queue = {seed}, deque([seed])
+    initial = [t for t in claims[seed].targets if t in claims] if seed in claims and claims[seed].kind == "Q" else [seed]
+    seen = set(initial)
+    queue: deque[str] = deque(initial)
     while queue:
         for child in rev.get(queue.popleft(), []):
             if child not in seen:
@@ -1733,56 +1834,200 @@ def stale(
 # ============================================================================
 
 class Status:
-    """按证据、过期结果与依赖计算状态：A- 为前提、D- 为决策（含过期证据时降级为待验证）；C- 自动算。"""
+    """Assurance 2.0 三值传播 + 染色计算：
+    - D-：external / empirical / assumed（挂证据过期或依赖未满足→proposed；挂未决质疑→challenged）
+    - Q-：open / resolved（若解决证据过期或 resolved_by 未支撑则自动重开为 open）/ residual_risk
+    - C-：challenged（受质疑）> proposed（待验证）> conditional（有条件支撑：含 assumed/residual_risk）> supported（已支撑）
+    """
 
-    def __init__(self, claims: dict[str, Claim], found: list[str] | None, ext=None):
-        self.claims, self.ext, self.memo = claims, ext, {}
+    def __init__(self, claims: dict[str, Claim], found: list[str] | None, ext=None, ext_detail=None):
+        self.claims = claims
+        self.ext = ext
+        self.ext_detail = ext_detail
+        self.memo: dict[str, tuple[str, str]] = {}
+        self.taint_memo: dict[str, tuple[frozenset[str], frozenset[str], frozenset[str]]] = {}
         self.stale_ids: set[str] | None = (
-            None if found is None else {m.group() for x in found if (m := re.match(r"[ACD]-\d{3,}", x))}
+            None if found is None else {m.group() for x in found if (m := re.match(r"[DCQ]-\d{3,}", x))}
         )
+        self._target_qs: dict[str, list[str]] = {}
+        for cid, c in sorted(claims.items()):
+            if c.kind == "Q" and c.active:
+                for t in c.targets:
+                    self._target_qs.setdefault(t, []).append(cid)
 
     def add_stale(self, found: list[str]) -> None:
         if self.stale_ids is None:
             self.stale_ids = set()
         for x in found:
-            if m := re.match(r"[ACD]-\d{3,}", x):
+            if m := re.match(r"[DCQ]-\d{3,}", x):
                 self.stale_ids.add(m.group())
         self.memo.clear()
+        self.taint_memo.clear()
+
+    def _eval_q(self, qid: str, seen: frozenset[str]) -> tuple[str, str]:
+        if qid in self.memo:
+            return self.memo[qid]
+        q = self.claims[qid]
+        if not q.active:
+            r = (q.status, "")
+        elif q.q_status == "open":
+            r = ("open", "")
+        elif q.q_status == "residual_risk":
+            r = ("residual_risk", "")
+        elif q.q_status == "resolved":
+            if q.evidence and self.stale_ids is not None and qid in self.stale_ids:
+                r = ("open", "解决证据已过期或数值已变（见 stale）")
+            else:
+                bad_res: list[str] = []
+                for rid in q.resolved_by:
+                    if rid in self.claims:
+                        rc = self.claims[rid]
+                        if not rc.active:
+                            bad_res.append(f"{rid}({STATUS_CN[rc.status]})")
+                        elif rid not in seen:
+                            rst, _ = self.get(rid, seen | {qid})
+                            if rst not in VALID_DEP_STATES:
+                                bad_res.append(f"{rid}({STATUS_CN.get(rst, rst)})")
+                if bad_res:
+                    r = ("open", f"解决依据未满足：{'、'.join(bad_res)}")
+                else:
+                    r = ("resolved", "")
+        else:
+            r = ("open", f"未知质疑状态 {q.q_status}")
+        self.memo[qid] = r
+        self.taint_memo[qid] = (frozenset(), frozenset(), frozenset())
+        q.computed = r
+        return r
+
+    def _fmt_taints(self, assumed: set[str], risks: set[str]) -> str:
+        parts: list[str] = []
+        if assumed:
+            parts.append(f"依赖暂定假设 {'、'.join(sorted(assumed))}")
+        if risks:
+            parts.append(f"含残余风险 {'、'.join(sorted(risks))}")
+        return "；".join(parts)
 
     def get(self, cid: str, seen: frozenset = frozenset()) -> tuple[str, str]:
         if cid in self.memo:
             return self.memo[cid]
         c = self.claims[cid]
+        if c.kind == "Q":
+            return self._eval_q(cid, seen)
         if not c.active:
             r = (c.status, "")
-        elif c.kind in ("A", "D"):
-            if c.evidence and self.stale_ids is not None and cid in self.stale_ids:
-                r = ("proposed", "证据过期或数值已变（见 stale）")
-            else:
-                r = ("premise" if c.kind == "A" else "decision", "")
-        elif not c.evidence and not c.deps:
-            r = ("proposed", "没有证据也没有依赖")
-        elif self.stale_ids is not None and cid in self.stale_ids:
-            r = ("proposed", "证据过期或数值已变（见 stale）")
-        else:
-            bad, other = [], []
-            for x in c.deps:
-                d = str(x["id"])
-                if EXT_RE.match(d):
+            self.memo[cid] = r
+            self.taint_memo[cid] = (frozenset(), frozenset(), frozenset())
+            c.computed = r
+            c.taints = {"assumed": set(), "residual_risk": set()}
+            c.open_questions = set()
+            return r
+
+        # 收集直接挂在本节点上的 Q-
+        open_qs: set[str] = set()
+        risk_qs: set[str] = set()
+        for qid in self._target_qs.get(cid, ()):
+            if qid in seen:
+                continue
+            qst, _ = self._eval_q(qid, seen | {cid})
+            if qst == "open":
+                open_qs.add(qid)
+            elif qst == "residual_risk":
+                risk_qs.add(qid)
+
+        assumed_set: set[str] = set()
+        if c.kind == "D" and c.basis == "assumed":
+            assumed_set.add(cid)
+
+        challenged_deps: list[str] = []
+        bad_deps: list[str] = []
+        other_errs: list[str] = []
+
+        for x in c.deps:
+            d = str(x["id"])
+            if EXT_RE.match(d):
+                if self.ext_detail is not None:
+                    est, ewhy, e_ass, e_risk, e_oqs = self.ext_detail(x, seen)
+                    assumed_set.update(e_ass)
+                    risk_qs.update(e_risk)
+                    open_qs.update(e_oqs)
+                    if est == "challenged":
+                        challenged_deps.append(f"{d}（{ewhy}）" if ewhy else d)
+                    elif est not in VALID_DEP_STATES:
+                        other_errs.append(ewhy or f"{d} 在上游未支撑")
+                else:
                     ok, why = self.ext(x, seen) if self.ext else (False, f"{d} 的上游未读取")
                     if not ok:
-                        other.append(why)
-                elif d not in self.claims or d in seen or self.get(d, seen | {cid})[0] not in VALID_DEP_STATES:
-                    bad.append(d)
-            parts = ([f"依赖的 {'、'.join(bad)} 未支撑"] if bad else []) + other
-            r = ("proposed", "；".join(parts)) if parts else ("supported", "")
+                        other_errs.append(why)
+            elif d not in self.claims or d in seen:
+                bad_deps.append(d)
+            elif self.claims[d].kind == "Q":
+                bad_deps.append(d)
+            else:
+                dst, _ = self.get(d, seen | {cid})
+                u_ass, u_risk, u_oqs = self.taint_memo.get(d, (frozenset(), frozenset(), frozenset()))
+                assumed_set.update(u_ass)
+                risk_qs.update(u_risk)
+                if dst == "challenged":
+                    open_qs.update(u_oqs)
+                    q_tag = f"（{'、'.join(sorted(u_oqs))}）" if u_oqs else ""
+                    challenged_deps.append(f"{d}{q_tag}")
+                elif dst not in VALID_DEP_STATES:
+                    bad_deps.append(d)
+
+        is_stale = self.stale_ids is not None and cid in self.stale_ids
+
+        if c.kind == "D":
+            if open_qs or challenged_deps:
+                c_parts: list[str] = []
+                direct_only = [q for q in sorted(open_qs) if q in self._target_qs.get(cid, ())]
+                if direct_only:
+                    c_parts.append(f"存在未决质疑 {'、'.join(direct_only)}")
+                if challenged_deps:
+                    c_parts.append(f"依赖的 {'、'.join(challenged_deps)} 受质疑")
+                r = ("challenged", "；".join(c_parts))
+            elif c.evidence and is_stale:
+                r = ("proposed", "证据过期或数值已变（见 stale）")
+            elif bad_deps or other_errs:
+                parts = ([f"依赖的 {'、'.join(bad_deps)} 未支撑"] if bad_deps else []) + other_errs
+                r = ("proposed", "；".join(parts))
+            elif c.basis == "empirical" and not c.evidence and not c.deps:
+                r = ("proposed", "empirical 决策缺少证据或依赖")
+            elif c.basis == "assumed":
+                r = ("decision_assumed", self._fmt_taints(assumed_set - {cid}, risk_qs))
+            else:
+                r = ("decision", self._fmt_taints(assumed_set, risk_qs))
+        else:
+            # C- 结论：受质疑 > 待验证 > 有条件支撑 > 已支撑
+            if open_qs or challenged_deps:
+                c_parts = []
+                direct_only = [q for q in sorted(open_qs) if q in self._target_qs.get(cid, ())]
+                if direct_only:
+                    c_parts.append(f"存在未决质疑 {'、'.join(direct_only)}")
+                if challenged_deps:
+                    c_parts.append(f"依赖的 {'、'.join(challenged_deps)} 受质疑")
+                r = ("challenged", "；".join(c_parts))
+            elif not c.evidence and not c.deps:
+                r = ("proposed", "没有证据也没有依赖")
+            elif is_stale:
+                r = ("proposed", "证据过期或数值已变（见 stale）")
+            elif bad_deps or other_errs:
+                parts = ([f"依赖的 {'、'.join(bad_deps)} 未支撑"] if bad_deps else []) + other_errs
+                r = ("proposed", "；".join(parts))
+            elif assumed_set or risk_qs:
+                r = ("conditional", self._fmt_taints(assumed_set, risk_qs))
+            else:
+                r = ("supported", "")
+
         self.memo[cid] = r
+        self.taint_memo[cid] = (frozenset(assumed_set), frozenset(risk_qs), frozenset(open_qs))
         c.computed = r
+        c.taints = {"assumed": set(assumed_set), "residual_risk": set(risk_qs)}
+        c.open_questions = set(open_qs)
         return r
 
 
-def compute_status(claims: dict[str, Claim], found: list[str] | None, ext=None) -> Status:
-    s = Status(claims, found, ext)
+def compute_status(claims: dict[str, Claim], found: list[str] | None, ext=None, ext_detail=None) -> Status:
+    s = Status(claims, found, ext, ext_detail)
     for cid in sorted(claims):
         s.get(cid)
     return s
@@ -1859,12 +2104,12 @@ class Bridge:
         """按需仅检查 target_ids 及其本仓依赖闭包的 DVC 过期，不重复跑已查过的结论。"""
         if not self.with_stale:
             if self._status is None:
-                self._status = Status(self.claims, None, self.ext)
+                self._status = Status(self.claims, None, self.ext, self.ext_detail)
             return None
         scope = set(self.claims.keys()) if target_ids is None else local_dep_closure(self.claims, target_ids)
         missing = scope - self._checked_ids
         if self._status is None:
-            self._status = Status(self.claims, [], self.ext)
+            self._status = Status(self.claims, [], self.ext, self.ext_detail)
         if not missing:
             return []
         self._checked_ids.update(missing)
@@ -1910,30 +2155,46 @@ class Bridge:
             return None, name, cid, pin, f"{name} 的 commit「{pin}」必须是 7–40 位十六进制提交哈希，不能写分支名、HEAD 或 tag"
         return self.repo(path), name, cid, pin, ""
 
-    def ext(self, dep: dict, seen: frozenset = frozenset()) -> tuple[bool, str]:
+    def ext_detail(
+        self, dep: dict, seen: frozenset = frozenset(),
+    ) -> tuple[str, str, set[str], set[str], set[str]]:
+        """返回 (上游状态, 原因, 跨仓assumed集合, 跨仓residual_risk集合, 跨仓open_q集合)。"""
         up, name, cid, pin, err = self.resolve(dep)
-        if err:
-            return False, err
-        assert up is not None
+        if err or up is None:
+            return "proposed", err, set(), set(), set()
+        alias = name.split(":", 1)[0]
         old = up.meta_at(pin, cid)
         if isinstance(old, str):
-            return False, old
+            return "proposed", old, set(), set(), set()
         cur = up.claims.get(cid)
         if cur is None:
-            return False, f"{name} 在上游当前版本中已不存在"
+            return "proposed", f"{name} 在上游当前版本中已不存在", set(), set(), set()
         if not cur.active:
-            return False, f"{name} 在上游{STATUS_CN[cur.status]}"
+            return "proposed", f"{name} 在上游{STATUS_CN[cur.status]}", set(), set(), set()
         if cur.meta != old:
-            return False, f"{name} 在锁定提交 {pin[:8]} 之后改过"
+            return "proposed", f"{name} 在锁定提交 {pin[:8]} 之后改过", set(), set(), set()
         vkey = (repo_key(up.root), cid)
         if vkey in self.reg["visiting"]:
-            return False, f"{name} 跨仓库依赖成环"
+            return "proposed", f"{name} 跨仓库依赖成环", set(), set(), set()
         self.reg["visiting"].add(vkey)
         try:
-            st, why = up.status({cid}).get(cid)
+            st_obj = up.status({cid})
+            st, why = st_obj.get(cid)
+            u_ass, u_risk, u_oqs = st_obj.taint_memo.get(cid, (frozenset(), frozenset(), frozenset()))
         finally:
             self.reg["visiting"].discard(vkey)
-        return (True, "") if st in VALID_DEP_STATES else (False, f"{name} 在上游未支撑（{why}）")
+        pref_ass = {f"{alias}:{x}" if ":" not in x else x for x in u_ass}
+        pref_risk = {f"{alias}:{x}" if ":" not in x else x for x in u_risk}
+        pref_oqs = {f"{alias}:{x}" if ":" not in x else x for x in u_oqs}
+        if st == "challenged":
+            return "challenged", why, pref_ass, pref_risk, pref_oqs
+        if st in VALID_DEP_STATES:
+            return st, "", pref_ass, pref_risk, pref_oqs
+        return "proposed", f"{name} 在上游未支撑（{why}）", pref_ass, pref_risk, pref_oqs
+
+    def ext(self, dep: dict, seen: frozenset = frozenset()) -> tuple[bool, str]:
+        st, why, _, _, _ = self.ext_detail(dep, seen)
+        return (True, "") if st in VALID_DEP_STATES else (False, why)
 
     def ext_deps(self):
         for c in sorted(self.claims.values(), key=lambda c: c.id):
@@ -1978,9 +2239,17 @@ class Bridge:
                 warnings.append(f"{c.id} 依赖的 {name} 在上游{STATUS_CN[cur.status]}，这条依赖需要复核")
 
     def describe(self, dep: dict) -> str:
-        ok, why = self.ext(dep)
+        st, why, _, _, _ = self.ext_detail(dep)
         pin = str(dep.get("commit") or "")[:8]
-        return f"上游已支撑，锁定 {pin}" if ok else f"上游不成立：{why}"
+        if st in ("supported", "decision"):
+            return f"上游已支撑，锁定 {pin}"
+        if st == "conditional":
+            return f"上游有条件支撑，锁定 {pin}"
+        if st == "decision_assumed":
+            return f"上游暂定假设，锁定 {pin}"
+        if st == "challenged":
+            return f"上游受质疑：{why}"
+        return f"上游不成立：{why}"
 
     def impact_down(self, affected: set[str], visited: frozenset | None = None) -> list[str]:
         visited = (visited or frozenset()) | {repo_key(self.root)}
@@ -2078,6 +2347,28 @@ def _check_dvcignore(root: Path, graph: DvcGraph, warnings: list[str]) -> None:
         warnings.append("dvc.yaml 含目录依赖，建议在 .dvcignore 中忽略 __pycache__/ 与 *.py[cod]，避免字节码变动触发误过期")
 
 
+def _matches_excluded(rel_path: str, excluded_paths: list[str]) -> str | None:
+    np = norm_rel(rel_path)
+    for ex in excluded_paths:
+        nex = norm_rel(ex)
+        if nex and (np == nex or np.startswith(nex + "/")):
+            return nex
+    return None
+
+
+def _cmd_excluded_hits(cmd: str | list[str], excluded_paths: list[str]) -> list[str]:
+    if not excluded_paths:
+        return []
+    text = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd or "")
+    hits: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9_.\-/]+", text):
+        if _matches_excluded(tok, excluded_paths):
+            nt = norm_rel(tok)
+            if nt not in hits:
+                hits.append(nt)
+    return hits
+
+
 def check(
     root: Path,
     claims: dict[str, Claim],
@@ -2099,10 +2390,58 @@ def check(
         unknown_keys = sorted(k for k in c.meta.keys() if str(k) not in ALLOWED_META_KEYS)
         for uk in unknown_keys:
             warnings.append(f"{c.id}: 未知字段「{uk}」（请检查拼写）")
-        if c.meta.get("status") is not None and c.status not in STATUSES:
-            errors.append(f"{c.id}: status「{c.status}」只能不写，或写 retracted / superseded")
+        if c.kind == "Q":
+            if c.meta.get("status") is not None and c.status not in Q_STATUSES:
+                errors.append(
+                    f"{c.id}: 质疑 status「{c.status}」只能是 open / resolved / residual_risk / retracted / superseded"
+                )
+        else:
+            if c.meta.get("status") is not None and c.status not in STATUSES:
+                errors.append(f"{c.id}: status「{c.status}」只能不写，或写 retracted / superseded")
         if not c.statement:
             errors.append(f"{c.id}: 缺少 statement")
+
+        # D- 决策/前提专属校验（GSN 封口依据 basis）
+        if c.kind == "D":
+            if c.basis not in BASES:
+                errors.append(f"{c.id}: D- 必须写 basis，且只能是 external / empirical / assumed（当前「{c.basis or '未写'}」）")
+            elif c.active:
+                if c.basis == "external":
+                    has_ext_dep = any(EXT_RE.match(str(d["id"])) for d in c.deps)
+                    if not c.sources and not has_ext_dep:
+                        errors.append(f"{c.id}: basis=external 必须提供 source（文献/教材/标准出处）或跨仓 depends_on")
+                elif c.basis == "empirical":
+                    if not c.evidence and not c.deps:
+                        errors.append(f"{c.id}: basis=empirical 必须提供 evidence 或 depends_on")
+                elif c.basis == "assumed":
+                    if not str(c.meta.get("scope") or "").strip() and not c.body.strip():
+                        warnings.append(f"{c.id}: basis=assumed 建议在 scope 或正文写明适用边界/失效条件")
+            for st_decl in c.declared_stages:
+                if stages is not None and st_decl not in stages:
+                    warnings.append(f"{c.id}: stages 中声明的实验 {st_decl} 不在 dvc.yaml 中")
+
+        # Q- 质疑/反证专属校验（Assurance 2.0 Defeater）
+        if c.kind == "Q":
+            raw_t = c.meta.get("targets")
+            if not isinstance(raw_t, list) or not c.targets:
+                errors.append(f"{c.id}: Q- 必须提供非空列表 targets（指向受质疑的 D-/C- 编号）")
+            else:
+                for tid in c.targets:
+                    if tid == c.id:
+                        errors.append(f"{c.id}: targets 不能指向自身")
+                    elif tid not in claims:
+                        errors.append(f"{c.id}: targets 中的 {tid} 不存在")
+                    elif claims[tid].kind == "Q":
+                        errors.append(f"{c.id}: targets 中的 {tid} 是质疑节点，建议直接指向对应 D-/C-")
+            if c.active and c.q_status == "resolved":
+                if not c.evidence and not c.resolved_by:
+                    errors.append(f"{c.id}: status=resolved 必须提供 evidence 或 resolved_by（新条目编号或提交哈希）")
+                for rid in c.resolved_by:
+                    if rid == c.id:
+                        errors.append(f"{c.id}: resolved_by 不能指向自身")
+                    elif not (rid in claims or HEX_COMMIT_RE.fullmatch(rid)):
+                        errors.append(f"{c.id}: resolved_by 中的「{rid}」既不是现有条目编号，也不是 7–40 位提交哈希")
+
         raw = c.meta.get("depends_on") or []
         if not isinstance(raw, list) or len(raw) != len(c.deps):
             errors.append(f"{c.id}: depends_on 必须是列表，每项含 id 和 why")
@@ -2118,6 +2457,8 @@ def check(
                 errors.append(f"{c.id}: 依赖了自己")
             elif did not in claims:
                 errors.append(f"{c.id}: 依赖的 {did} 不存在")
+            elif claims[did].kind == "Q":
+                errors.append(f"{c.id}: 不能把质疑 {did} 写进 depends_on（质疑应通过 {did} 的 targets 挂载）")
             elif c.active and not claims[did].active:
                 hint = f"（新版本 {succ[did]}）" if did in succ else ""
                 warnings.append(f"{c.id} 依赖的 {did} {STATUS_CN[claims[did].status]}{hint}，这条依赖需要复核")
@@ -2161,6 +2502,45 @@ def check(
         if len(c.body.strip().splitlines()) > BODY_MAX_LINES:
             warnings.append(f"{c.id}: 正文超过 {BODY_MAX_LINES} 行，细节请移到 results/ 或提交信息")
 
+    # 进论文结论自动门禁：禁止引用 excluded_paths（默认 work/）
+    if cfg.excluded_paths:
+        for c in sorted(claims.values(), key=lambda x: x.id):
+            if not c.active or c.kind == "Q":
+                continue
+            if not anchors(c, tags):
+                continue
+            dep_ids = local_dep_closure(claims, {c.id})
+            ev_stages: set[str] = set()
+            bad_hits: list[str] = []
+            for did in sorted(dep_ids):
+                dc = claims[did]
+                if dc.kind == "Q" and dc.q_status != "resolved":
+                    continue
+                for e in dc.evidence:
+                    ev_stages.add(str(e["stage"]))
+                    if e.get("metric") and ":" in str(e["metric"]):
+                        mp, _ = split_metric_spec(str(e["metric"]))
+                        if _matches_excluded(mp, cfg.excluded_paths):
+                            bad_hits.append(norm_rel(mp))
+                for rf in dc.refs:
+                    rf_path = rf.split("::", 1)[0]
+                    if _matches_excluded(rf_path, cfg.excluded_paths):
+                        bad_hits.append(norm_rel(rf_path))
+            for st_name in sorted(graph.closure(ev_stages)):
+                sinfo = graph.stages.get(st_name)
+                if not sinfo:
+                    continue
+                for pth in list(sinfo.deps) + list(sinfo.outs):
+                    if _matches_excluded(pth, cfg.excluded_paths):
+                        bad_hits.append(norm_rel(pth))
+                bad_hits.extend(_cmd_excluded_hits(sinfo.cmd, cfg.excluded_paths))
+            uniq_bad = sorted(set(bad_hits))
+            if uniq_bad:
+                sample = "、".join(uniq_bad[:3]) + ("…" if len(uniq_bad) > 3 else "")
+                errors.append(
+                    f"论文引用的 {c.id} 关联了排除探索路径（{sample}），进论文前须迁出 {'/'.join(cfg.excluded_paths)} 并纳入 DVC"
+                )
+
     for st, cnt in sorted(stage_ev_counts.items()):
         if cnt > cfg.aggregate_stage_warn_threshold:
             warnings.append(
@@ -2190,9 +2570,17 @@ def impact(
     for c in claims.values():
         for d in c.deps:
             rev.setdefault(str(d["id"]), []).append((c.id, " ".join(str(d.get("why") or "").split())))
-    path = {seed: [seed]}
+    path: dict[str, list[str]] = {seed: [seed]}
     why: dict[str, str] = {}
-    queue = deque([seed])
+    queue: deque[str] = deque()
+    if s.kind == "Q":
+        for tid in sorted(s.targets):
+            if tid in claims and tid not in path:
+                path[tid] = [seed, tid]
+                why[tid] = f"被质疑 {seed} 直接挂载"
+                queue.append(tid)
+    else:
+        queue.append(seed)
     truncated_depth = 0
     while queue:
         n = queue.popleft()
@@ -2210,7 +2598,7 @@ def impact(
     if not down:
         out.append("没有结论通过 depends_on 依赖它。")
     else:
-        out += [f"沿 depends_on 反向找到 {len(down)} 个结论。A → B 表示 A 依赖 B。是否仍成立由人判断。", ""]
+        out += [f"沿依赖图反向找到 {len(down)} 个受影响条目。A → B 表示 A 受 B 影响。是否仍成立由人判断。", ""]
         limit = len(down) if verbose else 20
         for x in down[:limit]:
             c = claims[x]
@@ -2264,7 +2652,7 @@ def recent_claims(
 
 def _fold_stale_for_index(found: list[str]) -> list[str]:
     """高扇出同一 stage 过期时折叠为单行摘要，防止 RESEARCH.md 膨胀。"""
-    pattern = re.compile(r"^([ACD]-\d{3,}) 的证据 (\S+) 已过期：(.*)$")
+    pattern = re.compile(r"^([DCQ]-\d{3,}) 的证据 (\S+) 已过期：(.*)$")
     grouped: dict[tuple[str, str], list[str]] = {}
     others: list[tuple[int, str]] = []
     order_keys: list[tuple[str, str]] = []
@@ -2300,23 +2688,45 @@ def index_head(
     *,
     graph: DvcGraph | None = None,
     fast: bool = False,
+    cfg: Config | None = None,
 ) -> str:
-    """RESEARCH.md：会话开始只读这一页（不含 git 滞后的最近改动，保持单提交幂等）。"""
+    """RESEARCH.md：会话开始只读这一页（范围边界 + 待处理 + 假设与残余风险暴露 + 概况）。"""
+    cfg = cfg or load_config(root)
     lines = [
         "# 研究状态索引", "",
         f"> 由 `uv run -p 3.13 tools/claims.py index` 生成，不要手改。会话开始读这一页；全表在 `{INDEX_ALL_FILE}`，"
-        "单条用 `claims.py show <编号>`，按条件列用 `claims.py ls`，最近改动用 `claims.py recent`。", "",
+        "单条用 `claims.py show <编号>`，纵向复审用 `claims.py trace`，按条件列用 `claims.py ls`。", "",
+    ]
+    if cfg.project_scope or cfg.out_of_scope:
+        lines += ["## 研究范围边界", ""]
+        if cfg.project_scope:
+            lines.append(f"- 核心范围：{cfg.project_scope}")
+        if cfg.out_of_scope:
+            lines.append(f"- 明确不做：{'；'.join(cfg.out_of_scope)}")
+        lines.append("")
+
+    open_q_items = [
+        f"{c.id}（目标 {'、'.join(c.targets)}{'；' + c.computed[1] if c.computed and c.computed[1] else ''}）：{c.statement}"
+        for c in sorted(claims.values(), key=lambda c: c.id)
+        if c.kind == "Q" and c.active and c.computed and c.computed[0] == "open"
+    ]
+    challenged_items = [
+        f"{c.id}（{c.computed[1]}）"
+        for c in sorted(claims.values(), key=lambda c: c.id)
+        if c.kind != "Q" and c.computed and c.computed[0] == "challenged"
     ]
     pending = [
         f"{c.id}（{c.computed[1]}）"
         for c in sorted(claims.values(), key=lambda c: c.id)
-        if c.computed and c.computed[0] == "proposed"
+        if c.kind != "Q" and c.computed and c.computed[0] == "proposed"
     ]
     stale_items = _fold_stale_for_index(found) if found else []
     todo: list[str] = []
     for kind, items, cmd in (
         ("错误", errors, "check"),
         ("警告", warnings, "check"),
+        ("未决质疑", open_q_items, "ls --kind Q --status 未决质疑"),
+        ("受质疑", challenged_items, "ls --status 受质疑"),
         ("过期", stale_items, "stale"),
         ("待验证", pending, "ls --status 待验证"),
     ):
@@ -2331,14 +2741,36 @@ def index_head(
         todo.append("- 本次生成用了 --fast（未对大文件做全量 DVC 哈希）")
     lines += ["## 待处理", ""] + (todo or ["- 无"])
 
-    n_c = Counter(c.computed[0] if c.computed else c.status for c in claims.values() if c.kind == "C")
-    na = sum(1 for c in claims.values() if c.kind == "A" and c.active)
-    nd = sum(1 for c in claims.values() if c.kind == "D" and c.active)
+    # 高可见度暴露区：所有活跃 assumed 假设与 residual_risk 残余风险
+    exposures: list[str] = []
+    for c in sorted(claims.values(), key=lambda x: x.id):
+        if c.kind == "D" and c.active and c.basis == "assumed":
+            affected_c = sum(
+                1 for other in claims.values()
+                if other.kind == "C" and other.active and c.id in other.taints.get("assumed", ())
+            )
+            sc = str(c.meta.get("scope") or "").strip()
+            sc_txt = f" [边界: {sc}]" if sc else ""
+            exposures.append(f"- 暂定假设 {c.id}（影响 {affected_c} 条结论）：{c.statement}{sc_txt}")
+    for c in sorted(claims.values(), key=lambda x: x.id):
+        if c.kind == "Q" and c.active and c.computed and c.computed[0] == "residual_risk":
+            t_txt = "、".join(c.targets)
+            exposures.append(f"- 残余风险 {c.id}（涉及 {t_txt}）：{c.statement}")
+    lines += ["", "## 假设与残余风险暴露", ""] + (exposures or ["- 无"])
+
+    n_d_basis = Counter(c.basis for c in claims.values() if c.kind == "D" and c.active)
+    nd = sum(n_d_basis.values())
+    n_c = Counter(c.computed[0] if c.computed else c.status for c in claims.values() if c.kind == "C" and c.active)
+    nc_act = sum(n_c.values())
+    n_q = Counter(c.computed[0] if c.computed else c.q_status for c in claims.values() if c.kind == "Q" and c.active)
+    nq_act = sum(n_q.values())
     n_ret = sum(1 for c in claims.values() if c.status == "retracted")
     n_sup = sum(1 for c in claims.values() if c.status == "superseded")
     overview = [
-        f"- 前提 {na} 条；决策 {nd} 条；结论 {n_c['supported'] + n_c['proposed']} 条："
-        f"已支撑 {n_c['supported']}、待验证 {n_c['proposed']}；已撤回 {n_ret}、已被替代 {n_sup}",
+        f"- 决策 {nd} 条（外部 {n_d_basis['external']}、实证 {n_d_basis['empirical']}、暂定假设 {n_d_basis['assumed']}）；"
+        f"结论 {nc_act} 条（已支撑 {n_c['supported']}、有条件支撑 {n_c['conditional']}、受质疑 {n_c['challenged']}、待验证 {n_c['proposed']}）；"
+        f"质疑 {nq_act} 条（未决 {n_q['open']}、已解决 {n_q['resolved']}、残余风险 {n_q['residual_risk']}）；"
+        f"已撤回 {n_ret}、已被替代 {n_sup}",
     ]
     g = graph or DvcGraph(root)
     if g.has_dvc_yaml or g.lock_stages:
@@ -2358,24 +2790,38 @@ def _stage_with_badges(c: Claim, st: str) -> str:
 
 
 def index(claims: dict[str, Claim], tags: dict[str, list[str]]) -> str:
-    """RESEARCH_ALL.md：全表。论文位置记到节，不记行号。"""
+    """RESEARCH_ALL.md：全表（D- 决策与前提 / C- 结论 / Q- 质疑与反证）。论文位置记到节，不记行号。"""
     succ = successors(claims)
     lines = [
         "# 结论全表", "",
-        "> 由 `uv run -p 3.13 tools/claims.py index` 生成，不要手改。待处理事项在 RESEARCH.md。"
+        "> 由 `uv run -p 3.13 tools/claims.py index` 生成，不要手改。待处理与风险暴露在 RESEARCH.md。"
         "论文位置记到节；具体行号用 `claims.py show <编号>` 现查。",
     ]
     ordered = sorted(claims.values(), key=lambda c: c.id)
-    for prefix, title in (("A-", "前提假设"), ("D-", "决策"), ("C-", "结论")):
-        rows = [c for c in ordered if c.id.startswith(prefix) and c.active]
-        if prefix == "D-" and not rows:
-            continue
-        lines += ["", f"## {title}", ""]
-        if not rows:
-            lines.append("（无）")
-            continue
+
+    # D- 决策与前提
+    d_rows = [c for c in ordered if c.kind == "D" and c.active]
+    lines += ["", "## 决策与前提（D-）", ""]
+    if not d_rows:
+        lines.append("（无）")
+    else:
+        lines += ["| 编号 | 依据 | 状态 | 内容 | 出处/依赖 | 证据 |", "|---|---|---|---|---|---|"]
+        for c in d_rows:
+            ev_str = ", ".join(_stage_with_badges(c, st) for st in sorted(c.stages())) or "—"
+            src_dep = ", ".join(c.sources + [dep_label(d) for d in c.deps]) or "—"
+            lines.append("| " + " | ".join([
+                c.id, BASIS_CN.get(c.basis, c.basis or "未填"), c.label,
+                cell(c.statement), cell(src_dep), ev_str,
+            ]) + " |")
+
+    # C- 结论
+    c_rows = [c for c in ordered if c.kind == "C" and c.active]
+    lines += ["", "## 结论（C-）", ""]
+    if not c_rows:
+        lines.append("（无）")
+    else:
         lines += ["| 编号 | 状态 | 内容 | 依赖 | 证据 | 论文位置 |", "|---|---|---|---|---|---|"]
-        for c in rows:
+        for c in c_rows:
             ev_str = ", ".join(_stage_with_badges(c, st) for st in sorted(c.stages())) or "—"
             lines.append("| " + " | ".join([
                 c.id, c.label, cell(c.statement),
@@ -2383,6 +2829,21 @@ def index(claims: dict[str, Claim], tags: dict[str, list[str]]) -> str:
                 ev_str,
                 cell("、".join(anchors(c, tags))) or "—",
             ]) + " |")
+
+    # Q- 质疑与反证
+    q_rows = [c for c in ordered if c.kind == "Q" and c.active]
+    lines += ["", "## 质疑与反证（Q-）", ""]
+    if not q_rows:
+        lines.append("（无）")
+    else:
+        lines += ["| 编号 | 状态 | 目标 | 内容 | 解决依据 |", "|---|---|---|---|---|"]
+        for c in q_rows:
+            res_parts = list(c.resolved_by) + [st for st in sorted(c.stages())]
+            lines.append("| " + " | ".join([
+                c.id, c.label, ", ".join(c.targets) or "—",
+                cell(c.statement), cell(", ".join(res_parts)) or "—",
+            ]) + " |")
+
     gone = [f"{c.id}→{succ[c.id]}" if c.id in succ else c.id for c in ordered if not c.active]
     lines += ["", "## 已撤回或已替代", "", "、".join(gone) or "（无）"]
     return "\n".join(lines) + "\n"
@@ -2392,26 +2853,53 @@ def show(claims: dict[str, Claim], tags: dict[str, list[str]], cid: str, br: Bri
     c, succ = claims[cid], successors(claims)
     why = f"：{c.computed[1]}" if c.computed and c.computed[1] else ""
     out = [f"# {cid}（{c.label}{why}）", "", f"- 陈述：{c.statement}", f"- 适用范围：{c.meta.get('scope') or '未写'}"]
+    if c.kind == "D":
+        out.append(f"- 依据：{BASIS_CN.get(c.basis, c.basis or '未写')}（{c.basis or '未写'}）")
+        if c.sources:
+            out.append(f"- 来源：{'；'.join(c.sources)}")
+        if c.declared_stages:
+            out.append(f"- 覆盖实验：{'、'.join(c.declared_stages)}")
+        if c.refs:
+            out.append(f"- 代码锚点：{'、'.join(c.refs)}")
+    if c.kind == "Q":
+        out.append(f"- 目标：{'、'.join(c.targets) or '无'}")
+        if c.resolved_by:
+            out.append(f"- 解决依据：{'、'.join(c.resolved_by)}")
     if c.meta.get("supersedes"):
         out.append(f"- 替代了 {c.meta['supersedes']}")
     if cid in succ:
         out.append(f"- 已被 {succ[cid]} 替代")
-    out.append("- 依赖：" + ("无" if not c.deps else ""))
-    for d in c.deps:
-        dc = claims.get(str(d["id"]))
-        label = (br.describe(d) if br else "别的仓库") if EXT_RE.match(str(d["id"])) else (dc.label if dc else "不存在")
-        out.append(f"  - {d['id']}（{label}）：{' '.join(str(d.get('why') or '').split()) or '未写理由'}")
+    if c.kind != "Q":
+        direct_qs = sorted(
+            q.id for q in claims.values() if q.kind == "Q" and q.active and cid in q.targets
+        )
+        if direct_qs:
+            q_desc = "、".join(f"{q}（{claims[q].label}）" for q in direct_qs)
+            out.append(f"- 挂载质疑：{q_desc}")
+        if c.taints.get("assumed") or c.taints.get("residual_risk"):
+            t_parts: list[str] = []
+            if c.taints.get("assumed"):
+                t_parts.append(f"暂定假设 {'、'.join(sorted(c.taints['assumed']))}")
+            if c.taints.get("residual_risk"):
+                t_parts.append(f"残余风险 {'、'.join(sorted(c.taints['residual_risk']))}")
+            out.append(f"- 风险染色：{'；'.join(t_parts)}")
+        out.append("- 依赖：" + ("无" if not c.deps else ""))
+        for d in c.deps:
+            dc = claims.get(str(d["id"]))
+            label = (br.describe(d) if br else "别的仓库") if EXT_RE.match(str(d["id"])) else (dc.label if dc else "不存在")
+            out.append(f"  - {d['id']}（{label}）：{' '.join(str(d.get('why') or '').split()) or '未写理由'}")
     out.append("- 证据：" + ("无" if not c.evidence else ""))
     for e in c.evidence:
         st = str(e["stage"])
         b = sorted(c.badges.get(st, ()))
         badge_txt = f" [{'/'.join(b)}]" if b else ""
         out.append(f"  - {st}{badge_txt}：{e.get('metric') or '（无指标）'} = {e.get('value')}")
-    down = sorted(x.id for x in claims.values() if any(str(d["id"]) == cid for d in x.deps))
-    out += [
-        f"- 直接下游：{'、'.join(down) or '无'}（全部下游用 impact）",
-        f"- 论文位置：{'、'.join(anchors(c, tags)) or '未标注'}",
-    ]
+    if c.kind != "Q":
+        down = sorted(x.id for x in claims.values() if any(str(d["id"]) == cid for d in x.deps))
+        out += [
+            f"- 直接下游：{'、'.join(down) or '无'}（全部下游用 impact）",
+            f"- 论文位置：{'、'.join(anchors(c, tags)) or '未标注'}",
+        ]
     return out + (["", c.body.strip()] if c.body.strip() else [])
 
 
@@ -2424,16 +2912,570 @@ def ls(
 ) -> list[str]:
     rows = []
     for c in sorted(claims.values(), key=lambda c: c.id):
-        st = c.computed[0] if c.computed else c.status
+        st = c.computed[0] if c.computed else (c.q_status if c.kind == "Q" else c.status)
         if (
             (kind and not c.id.startswith(kind.upper() + "-"))
             or (status and status not in (st, c.label))
-            or (stage and stage not in c.stages())
+            or (stage and stage not in c.stages() and stage not in c.declared_stages)
             or (text and text not in c.statement)
         ):
             continue
         rows.append(f"{c.id}  {c.label}  {c.statement[:80]}")
     return rows
+
+
+# ============================================================================
+# 7b. trace：基于 dvc.yaml + Python AST 的纵向审查全景抽离（零日常手填税）
+# ============================================================================
+
+_MATLAB_FUNC_RE = re.compile(r"^\s*function\s+(?:[^=]+=\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|$)")
+
+
+def _extract_cmd_entries(root: Path, cmd: str | list[str]) -> list[str]:
+    """从 dvc.yaml 的 cmd 字符串提取本仓存在的入口脚本（支持 python script.py / uv run ... script.py / -m pkg.mod）。"""
+    text = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd or "")
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    entries: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-m" and i + 1 < len(tokens):
+            mod = tokens[i + 1].replace(".", "/")
+            for cand in (f"{mod}.py", f"{mod}/__init__.py"):
+                if (root / cand).is_file():
+                    nc = norm_rel(cand)
+                    if nc not in entries:
+                        entries.append(nc)
+                    break
+            i += 2
+            continue
+        clean = tok.strip("'\"();&|")
+        if clean.endswith((".py", ".m", ".sh", ".jl", ".R", ".r")) and (root / clean).is_file():
+            nc = norm_rel(clean)
+            if nc not in entries:
+                entries.append(nc)
+        i += 1
+    return entries
+
+
+def _is_trivial_num(val) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return True
+    if val in TRIVIAL_CONSTANTS:
+        return True
+    if isinstance(val, int) and -10 <= val <= 10:
+        return True
+    return False
+
+
+def _extract_node_constants(node: ast.AST) -> list[str]:
+    """从单个函数或模块顶层 AST 提取非平凡数值字面量（跳过 range() 参数与常见平凡值）。"""
+    skip_ids: set[int] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Name) and fn.id in ("range", "round", "len"):
+                for a in sub.args:
+                    skip_ids.add(id(a))
+        elif isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.USub) and isinstance(sub.operand, ast.Constant):
+            if isinstance(sub.operand.value, (int, float)) and not isinstance(sub.operand.value, bool):
+                skip_ids.add(id(sub.operand))
+    found: list[str] = []
+    seen: set[str] = set()
+    for sub in ast.walk(node):
+        if id(sub) in skip_ids:
+            continue
+        val = None
+        if isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.USub) and isinstance(sub.operand, ast.Constant):
+            if isinstance(sub.operand.value, (int, float)) and not isinstance(sub.operand.value, bool):
+                val = -sub.operand.value
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)) and not isinstance(sub.value, bool):
+            val = sub.value
+        if val is not None and not _is_trivial_num(val):
+            s = format(val, ".12g") if isinstance(val, float) else str(val)
+            if s not in seen:
+                seen.add(s)
+                found.append(s)
+    return found
+
+
+def _extract_calls_from_node(node: ast.AST) -> set[tuple[str | None, str]]:
+    """返回 {(obj_name_or_None, func_name), ...}。"""
+    calls: set[tuple[str | None, str]] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            if isinstance(fn, ast.Name):
+                calls.add((None, fn.id))
+            elif isinstance(fn, ast.Attribute):
+                base = fn.value.id if isinstance(fn.value, ast.Name) else None
+                calls.add((base, fn.attr))
+    return calls
+
+
+def _resolve_local_module(root: Path, cur_file: Path, module_name: str, level: int = 0) -> Path | None:
+    stdlib = getattr(sys, "stdlib_module_names", frozenset())
+    top_pkg = module_name.split(".", 1)[0] if module_name else ""
+    if level == 0 and top_pkg in stdlib:
+        return None
+    bases: list[Path] = []
+    if level > 0:
+        base = cur_file.parent
+        for _ in range(level - 1):
+            base = base.parent
+        bases.append(base)
+    else:
+        bases.extend([cur_file.parent, root])
+    rel_parts = module_name.replace(".", "/") if module_name else ""
+    for base in bases:
+        cands = (
+            [base / f"{rel_parts}.py", base / rel_parts / "__init__.py"]
+            if rel_parts
+            else [base / "__init__.py"]
+        )
+        for cand in cands:
+            try:
+                rc = cand.resolve()
+                if rc.is_file() and (root == rc or root in rc.parents):
+                    return rc
+            except OSError:
+                continue
+    return None
+
+
+def _parse_python_file(root: Path, rel_path: str) -> dict | None:
+    """解析本仓单个 Python 文件的函数定义、导入映射与顶层调用/常量。"""
+    fp = (root / rel_path).resolve()
+    if not fp.is_file():
+        return None
+    try:
+        tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel_path)
+    except SyntaxError:
+        return {"parse_error": True, "funcs": {}, "top_calls": set(), "top_consts": [], "imports": {}, "from_imports": {}}
+
+    funcs: dict[str, dict] = {}
+    imports: dict[str, str] = {}            # alias -> rel_path
+    from_imports: dict[str, tuple[str, str]] = {}  # local_alias -> (rel_path, orig_name)
+    top_calls: set[tuple[str | None, str]] = set()
+    top_consts: list[str] = []
+
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                tgt = _resolve_local_module(root, fp, alias.name, 0)
+                if tgt is not None:
+                    as_name = alias.asname or alias.name.split(".", 1)[0]
+                    imports[as_name] = norm_rel(str(tgt.relative_to(root)))
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            tgt = _resolve_local_module(root, fp, mod, node.level or 0)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                as_name = alias.asname or alias.name
+                if tgt is not None:
+                    from_imports[as_name] = (norm_rel(str(tgt.relative_to(root))), alias.name)
+                else:
+                    sub_mod = f"{mod}.{alias.name}" if mod else alias.name
+                    sub_tgt = _resolve_local_module(root, fp, sub_mod, node.level or 0)
+                    if sub_tgt is not None:
+                        imports[as_name] = norm_rel(str(sub_tgt.relative_to(root)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs[node.name] = {
+                "lineno": node.lineno,
+                "calls": _extract_calls_from_node(node),
+                "consts": _extract_node_constants(node),
+            }
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{node.name}.{sub.name}"
+                    funcs[qname] = {
+                        "lineno": sub.lineno,
+                        "calls": _extract_calls_from_node(sub),
+                        "consts": _extract_node_constants(sub),
+                    }
+        else:
+            top_calls.update(_extract_calls_from_node(node))
+            for c in _extract_node_constants(node):
+                if c not in top_consts:
+                    top_consts.append(c)
+
+    return {
+        "parse_error": False,
+        "funcs": funcs,
+        "top_calls": top_calls,
+        "top_consts": top_consts,
+        "imports": imports,
+        "from_imports": from_imports,
+    }
+
+
+def _trace_stage_code(
+    root: Path,
+    sinfo: StageInfo,
+    cfg: Config,
+    *,
+    all_funcs: bool = False,
+    file_cache: dict[str, dict | None] | None = None,
+) -> tuple[list[dict], list[str]]:
+    """自动从 stage 入口脚本沿本仓 import/调用图抽离实际参与计算的本仓函数与非平凡常量。"""
+    cache = file_cache if file_cache is not None else {}
+    entries = _extract_cmd_entries(root, sinfo.cmd)
+    has_py_entry = any(e.endswith(".py") for e in entries)
+    # 补充 deps 中显式列出的独立脚本：若 cmd 已含 .py 入口，不把纯依赖库 .py 当独立入口（靠 import 调用图精准追踪）；
+    # 非 Python 脚本（如 matlab -batch 调用的 .m）或 cmd 未显式写 .py 时才从 deps 兜底补充。
+    for dep in sinfo.deps:
+        if dep in entries or not (root / dep).is_file():
+            continue
+        if dep.endswith((".m", ".sh", ".jl")) or (dep.endswith(".py") and not has_py_entry):
+            entries.append(dep)
+
+    def _get_py(rel: str) -> dict | None:
+        if rel not in cache:
+            cache[rel] = _parse_python_file(root, rel)
+        return cache[rel]
+
+    def _ignored_path(rel: str) -> bool:
+        return not all_funcs and any(path_overlaps(rel, ip) for ip in cfg.trace_ignore_paths)
+
+    def _ignored_func(fn: str) -> bool:
+        short = fn.split(".")[-1]
+        return not all_funcs and (fn in cfg.trace_ignore_funcs or short in cfg.trace_ignore_funcs)
+
+    items: list[dict] = []
+    seen_items: set[tuple[str, str]] = set()
+    notes: list[str] = []
+
+    def _add_item(rel: str, func: str, lineno: int, consts: list[str], kind: str = "py") -> None:
+        if _ignored_path(rel):
+            return
+        if func and func != "<module>" and _ignored_func(func) and not consts:
+            return
+        key = (rel, func)
+        if key in seen_items:
+            return
+        seen_items.add(key)
+        items.append({"file": rel, "func": func, "lineno": lineno, "consts": consts, "kind": kind})
+
+    # BFS 追踪 (rel_file, func_name_or_None)
+    visited_nodes: set[tuple[str, str | None]] = set()
+    queue: deque[tuple[str, str | None, int]] = deque()
+    for ent in entries:
+        if ent.endswith(".py"):
+            queue.append((ent, None, 0))
+        elif ent.endswith(".m"):
+            fp = root / ent
+            m_funcs: list[tuple[str, int]] = []
+            try:
+                for ln_no, ln in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                    m = _MATLAB_FUNC_RE.match(ln)
+                    if m:
+                        m_funcs.append((m.group(1), ln_no))
+            except OSError:
+                pass
+            if m_funcs:
+                for fn, ln_no in m_funcs:
+                    _add_item(ent, fn, ln_no, [], kind="non-py")
+            else:
+                _add_item(ent, "<script>", 1, [], kind="non-py")
+            notes.append(f"{ent} 为非 Python 脚本，按文件/顶层函数级列出")
+        else:
+            _add_item(ent, "<script>", 1, [], kind="non-py")
+            notes.append(f"{ent} 为非 Python 脚本，按文件级列出")
+
+    while queue:
+        rel, fn, depth = queue.popleft()
+        if (rel, fn) in visited_nodes or depth > 8:
+            continue
+        visited_nodes.add((rel, fn))
+        parsed = _get_py(rel)
+        if parsed is None:
+            continue
+        if parsed.get("parse_error"):
+            _add_item(rel, "<parse_error>", 1, [], kind="py")
+            continue
+
+        if fn is None:
+            calls = parsed["top_calls"]
+            # 若入口脚本顶层无函数调用但定义了函数，兜底列出其顶层函数；若全为顶层脚本逻辑则记 <module>
+            if not parsed["funcs"]:
+                _add_item(rel, "<module>", 1, parsed["top_consts"])
+            else:
+                if parsed["top_consts"]:
+                    _add_item(rel, "<module>", 1, parsed["top_consts"])
+                if not calls:
+                    for fname, fmeta in parsed["funcs"].items():
+                        _add_item(rel, fname, fmeta["lineno"], fmeta["consts"])
+        else:
+            fmeta = parsed["funcs"].get(fn)
+            if fmeta is None:
+                continue
+            _add_item(rel, fn, fmeta["lineno"], fmeta["consts"])
+            calls = fmeta["calls"]
+
+        for obj_name, call_name in sorted(calls, key=lambda x: (x[0] or "", x[1])):
+            if obj_name is None:
+                if call_name in parsed["funcs"]:
+                    queue.append((rel, call_name, depth + 1))
+                elif call_name in parsed["from_imports"]:
+                    tgt_file, orig = parsed["from_imports"][call_name]
+                    tgt_p = _get_py(tgt_file)
+                    if tgt_p and orig in tgt_p["funcs"]:
+                        queue.append((tgt_file, orig, depth + 1))
+                    elif tgt_p:
+                        # 可能是类名实例化：拉入其 __init__ 或全部方法
+                        matched_cls = [k for k in tgt_p["funcs"] if k.startswith(f"{orig}.")]
+                        for mk in matched_cls:
+                            queue.append((tgt_file, mk, depth + 1))
+                else:
+                    # 本文件内类名实例化
+                    matched_cls = [k for k in parsed["funcs"] if k.startswith(f"{call_name}.")]
+                    for mk in matched_cls:
+                        queue.append((rel, mk, depth + 1))
+            else:
+                if obj_name in parsed["imports"]:
+                    tgt_file = parsed["imports"][obj_name]
+                    tgt_p = _get_py(tgt_file)
+                    if tgt_p and call_name in tgt_p["funcs"]:
+                        queue.append((tgt_file, call_name, depth + 1))
+                elif obj_name == "self" and fn and "." in fn:
+                    cls_name = fn.split(".", 1)[0]
+                    cand = f"{cls_name}.{call_name}"
+                    if cand in parsed["funcs"]:
+                        queue.append((rel, cand, depth + 1))
+
+    return items, notes
+
+
+def _check_ref_exists(root: Path, ref: str, file_cache: dict[str, dict | None]) -> bool:
+    if "::" not in ref:
+        return (root / norm_rel(ref)).exists()
+    rel_raw, sym = ref.split("::", 1)
+    rel = norm_rel(rel_raw)
+    fp = root / rel
+    if not fp.is_file():
+        return False
+    if rel.endswith(".py"):
+        if rel not in file_cache:
+            file_cache[rel] = _parse_python_file(root, rel)
+        parsed = file_cache[rel]
+        if not parsed or parsed.get("parse_error"):
+            return True
+        if sym in parsed["funcs"]:
+            return True
+        # 也支持模块顶层常量或类名
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and node.name == sym:
+                    return True
+                if isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name) and t.id == sym:
+                            return True
+                if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == sym:
+                    return True
+        except SyntaxError:
+            return True
+        return False
+    return True
+
+
+def trace(
+    root: Path,
+    claims: dict[str, Claim],
+    tags: dict[str, list[str]],
+    seed_ids: list[str],
+    *,
+    cfg: Config,
+    graph: DvcGraph,
+    br: Bridge,
+    all_funcs: bool = False,
+) -> list[str]:
+    """纵向审查全景抽离：从目标结论反查流程(Stage↔Data)、本仓函数与常量(AST)、参数证据与风险质疑。"""
+    closure_ids = local_dep_closure(claims, seed_ids)
+    # 收集所有关联 D-（含闭包内及全局显式覆盖相关 stage/refs 的活跃 D-）
+    seed_ev_stages: set[str] = set()
+    for cid in closure_ids:
+        c = claims[cid]
+        if c.active and c.kind != "Q":
+            seed_ev_stages.update(c.stages())
+            seed_ev_stages.update(c.declared_stages)
+    stage_closure = graph.closure(seed_ev_stages)
+    topo_stages = [s for s in graph.topo_order(stage_closure) if s in graph.named_stages]
+
+    # 收集可匹配 stage/refs 的活跃 D-
+    active_ds = [c for c in sorted(claims.values(), key=lambda x: x.id) if c.kind == "D" and c.active]
+    closure_ds = [c for c in active_ds if c.id in closure_ids]
+
+    header_targets = "、".join(seed_ids)
+    out = [f"# 纵向复审全景底稿（{header_targets}）", ""]
+    if cfg.project_scope or cfg.out_of_scope:
+        if cfg.project_scope:
+            out.append(f"- 核心范围：{cfg.project_scope}")
+        if cfg.out_of_scope:
+            out.append(f"- 明确不做：{'；'.join(cfg.out_of_scope)}")
+        out.append("")
+
+    # 汇总目标结论状态
+    out += ["## 0. 目标结论状态", ""]
+    for sid in seed_ids:
+        c = claims[sid]
+        why = f"：{c.computed[1]}" if c.computed and c.computed[1] else ""
+        anc = "、".join(anchors(c, tags)) or "未进论文"
+        out.append(f"- {sid}（{c.label}{why}）[{anc}]：{c.statement}")
+
+    # 1. 流程与数据流（Stage ↔ Data）
+    out += ["", "## 1. 流程与数据流（Stage ↔ Data）", ""]
+    file_cache: dict[str, dict | None] = {}
+    stage_code_map: dict[str, list[dict]] = {}
+    all_notes: list[str] = []
+    entry_scripts_by_stage: list[tuple[str, list[str]]] = []
+
+    if not topo_stages:
+        out.append("（未关联 dvc.yaml 中的命名实验 stage）")
+    else:
+        for st in topo_stages:
+            sinfo = graph.named_stages[st]
+            entries = _extract_cmd_entries(root, sinfo.cmd)
+            entry_scripts_by_stage.append((st, entries))
+            # 找出覆盖该 stage 的 D-
+            matched_ds: list[Claim] = []
+            for d in active_ds:
+                if (
+                    st in d.declared_stages
+                    or st in d.stages()
+                    or any(
+                        path_overlaps(rf.split("::", 1)[0], dep)
+                        for rf in d.refs
+                        for dep in (list(sinfo.deps) + entries)
+                    )
+                ):
+                    matched_ds.append(d)
+            ins = ", ".join(sinfo.deps[:4]) + ("…" if len(sinfo.deps) > 4 else "")
+            outs_s = ", ".join(sinfo.outs[:3]) + ("…" if len(sinfo.outs) > 3 else "")
+            if matched_ds:
+                d_txt = "、".join(f"{d.id}[{d.basis} ✓]" for d in matched_ds)
+            else:
+                d_txt = "⚠ 流程无 D- 依据（待复审）"
+            out.append(f"- [{st}] `{ins or '—'}` → `{outs_s or '—'}`")
+            out.append(f"  - 流程依据：{d_txt}")
+            if entries:
+                out.append(f"  - 入口脚本：{', '.join(entries)}")
+            code_items, notes = _trace_stage_code(root, sinfo, cfg, all_funcs=all_funcs, file_cache=file_cache)
+            stage_code_map[st] = code_items
+            all_notes.extend(notes)
+        # 跨代脚本一览（方便一眼发现混用两代模型入口）
+        uniq_entries = sorted({e for _, es in entry_scripts_by_stage for e in es})
+        if len(uniq_entries) > 1:
+            out.append(f"- 涉及入口脚本汇总（共 {len(uniq_entries)} 个，核对是否同一代模型）：{', '.join(uniq_entries)}")
+
+    # 2. 本仓函数与非平凡常量（AST 自动反抽）
+    out += ["", "## 2. 本仓函数与非平凡常量（AST 自动反抽）", ""]
+    agg_funcs: dict[tuple[str, str], dict] = {}
+    for st in topo_stages:
+        for item in stage_code_map.get(st, []):
+            key = (item["file"], item["func"])
+            if key not in agg_funcs:
+                agg_funcs[key] = {**item, "stages": [st]}
+            elif st not in agg_funcs[key]["stages"]:
+                agg_funcs[key]["stages"].append(st)
+
+    if not agg_funcs:
+        out.append("（未从 dvc.yaml 入口抽离到本仓函数）")
+    else:
+        uncovered_cnt = 0
+        for (rel, fn), info in sorted(agg_funcs.items()):
+            sym_key = f"{rel}::{fn}" if fn not in ("<module>", "<script>", "<parse_error>") else rel
+            matched_ds = [
+                d for d in active_ds
+                if any(
+                    norm_rel(rf.split("::", 1)[0]) == rel
+                    and ("::" not in rf or rf.split("::", 1)[1] == fn)
+                    for rf in d.refs
+                )
+            ]
+            const_txt = f"  常量: [{', '.join(info['consts'][:8])}{'…' if len(info['consts']) > 8 else ''}]" if info["consts"] else ""
+            st_txt = f" (stage: {','.join(info['stages'])})"
+            if matched_ds:
+                cov_txt = "✓ " + "、".join(f"{d.id}[{d.basis}]" for d in matched_ds)
+            else:
+                uncovered_cnt += 1
+                cov_txt = "⚠ 函数无 D- 覆盖（待复审）"
+            out.append(f"- `{sym_key}` (L{info['lineno']}){st_txt}{const_txt}")
+            out.append(f"  - 函数依据：{cov_txt}")
+        out.append(f"- 函数覆盖统计：已覆盖 {len(agg_funcs) - uncovered_cnt} / 共 {len(agg_funcs)} 项")
+    for note in sorted(set(all_notes)):
+        out.append(f"- 注：{note}")
+
+    # 核查闭包内 D- 是否有已失效的 refs
+    stale_refs: list[str] = []
+    for d in closure_ds:
+        for rf in d.refs:
+            if not _check_ref_exists(root, rf, file_cache):
+                stale_refs.append(f"{d.id} 的 refs 失效：`{rf}` 不存在")
+
+    # 3. 参数与指标证据
+    out += ["", "## 3. 参数与指标证据", ""]
+    param_keys: dict[str, set[str]] = {}
+    for st in topo_stages:
+        for pf, keys in graph.named_stages[st].params.items():
+            param_keys.setdefault(pf, set()).update(keys)
+    if param_keys:
+        snap = _extract_param_snapshot(root, {pf: sorted(ks) for pf, ks in param_keys.items()})
+        for pf in sorted(param_keys):
+            sub = snap.get(pf) or {}
+            if param_keys[pf]:
+                for k in sorted(param_keys[pf]):
+                    val = sub.get(k, "<missing>")
+                    out.append(f"- 参数 `{pf}:{k}` = `{val}`")
+            else:
+                out.append(f"- 参数 `{pf}` = `{sub}`")
+    else:
+        out.append("- 参数：（dvc.yaml 未声明 params）")
+
+    ev_lines: list[str] = []
+    for cid in sorted(closure_ids):
+        c = claims[cid]
+        if not c.active or not c.evidence:
+            continue
+        for e in c.evidence:
+            st = str(e["stage"])
+            b = sorted(c.badges.get(st, ()))
+            b_txt = f" [{'/'.join(b)}]" if b else ""
+            ev_lines.append(f"- 指标 {cid} ← {st}{b_txt}：`{e.get('metric') or '—'}` = `{e.get('value')}`")
+    out.extend(ev_lines or ["- 指标：（无）"])
+
+    # 4. 风险、假设与未决质疑
+    out += ["", "## 4. 风险、假设与未决质疑", ""]
+    risk_lines: list[str] = []
+    for cid in sorted(closure_ids):
+        c = claims[cid]
+        if c.kind == "Q" and c.active and c.computed:
+            if c.computed[0] == "open":
+                risk_lines.append(f"- ⛔ 未决质疑 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
+            elif c.computed[0] == "residual_risk":
+                risk_lines.append(f"- ⚠ 残余风险 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
+    for d in closure_ds:
+        if d.basis == "assumed":
+            sc = str(d.meta.get("scope") or "").strip()
+            risk_lines.append(f"- ⚠ 暂定假设 {d.id}：{d.statement}" + (f" [边界: {sc}]" if sc else ""))
+    for sr in stale_refs:
+        risk_lines.append(f"- ⚠ {sr}")
+    # 排除路径检查
+    if cfg.excluded_paths:
+        for st in topo_stages:
+            sinfo = graph.named_stages[st]
+            for pth in list(sinfo.deps) + list(sinfo.outs) + _cmd_excluded_hits(sinfo.cmd, cfg.excluded_paths):
+                if _matches_excluded(pth, cfg.excluded_paths):
+                    risk_lines.append(f"- ❌ 探索路径违例：stage `{st}` 引用了 `{pth}`")
+                    break
+    out.extend(risk_lines or ["- 无"])
+    return out
 
 
 # ============================================================================
@@ -2921,7 +3963,7 @@ def _load_state(root: Path, cfg: Config) -> dict:
 def _high_water(root: Path, claims: dict[str, Claim], cfg: Config) -> dict[str, int]:
     st = _load_state(root, cfg)
     hw_raw = st.get("high_water") if isinstance(st.get("high_water"), dict) else {}
-    hw = {k: int(hw_raw.get(k, 0) or 0) for k in ("A", "C", "D")}
+    hw = {k: int(hw_raw.get(k, 0) or 0) for k in ("D", "C", "Q")}
     for cid in claims:
         k, num = cid.split("-", 1)
         if k in hw:
@@ -2934,6 +3976,22 @@ def _yaml_quote(val: str) -> str:
     return f'"{escaped}"'
 
 
+def _parse_ev_args(evidence: list[str] | None) -> tuple[list[dict], str]:
+    ev_items: list[dict] = []
+    for raw_ev in evidence or []:
+        if ":" not in raw_ev:
+            ev_items.append({"stage": raw_ev.strip()})
+            continue
+        parts = raw_ev.split(":", 3)
+        if len(parts) < 3:
+            return [], f"--evidence 格式应为 STAGE 或 STAGE:METRIC_PATH:KEY:VALUE，收到：{raw_ev}"
+        item: dict = {"stage": parts[0].strip(), "metric": f"{parts[1].strip()}:{parts[2].strip()}"}
+        if len(parts) == 4:
+            item["value"] = parts[3]
+        ev_items.append(item)
+    return ev_items, ""
+
+
 def cmd_new(
     root: Path,
     kind: str,
@@ -2942,16 +4000,37 @@ def cmd_new(
     cid_opt: str | None = None,
     depends_on: list[str] | None = None,
     evidence: list[str] | None = None,
+    *,
+    basis: str | None = None,
+    sources: list[str] | None = None,
+    stages: list[str] | None = None,
+    refs: list[str] | None = None,
+    targets: list[str] | None = None,
+    q_status: str | None = None,
+    resolved_by: list[str] | None = None,
     cfg: Config | None = None,
 ) -> int:
     cfg = cfg or load_config(root)
     k = kind.upper()
-    if k not in ("A", "C", "D"):
-        print(f"类别必须是 A / C / D，收到：{kind}", file=sys.stderr)
+    if k not in ("D", "C", "Q"):
+        print(f"类别必须是 D / C / Q，收到：{kind}", file=sys.stderr)
         return 1
     if not statement.strip():
         print("必须提供非空 --statement", file=sys.stderr)
         return 1
+
+    if k == "D":
+        if basis not in BASES:
+            print("新建 D- 必须指定 --basis external|empirical|assumed", file=sys.stderr)
+            return 1
+    if k == "Q":
+        if not targets:
+            print("新建 Q- 必须至少指定一个 --target <D-/C- 编号>", file=sys.stderr)
+            return 1
+        qst = (q_status or "open").strip()
+        if qst not in ("open", "resolved", "residual_risk"):
+            print(f"Q- 的 --status 只能是 open / resolved / residual_risk，收到：{qst}", file=sys.stderr)
+            return 1
 
     errs: list[str] = []
     folder = root / cfg.claims_dir
@@ -2978,7 +4057,7 @@ def cmd_new(
 
     dep_items: list[dict] = []
     for raw_dep in depends_on or []:
-        m_ext = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*:[ACD]-\d{3,})(?:@([0-9a-fA-F]{7,40}))?:(.*)$", raw_dep)
+        m_ext = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.\-]*:[DCQ]-\d{3,})(?:@([0-9a-fA-F]{7,40}))?:(.*)$", raw_dep)
         if m_ext:
             d_id, d_commit, d_why = m_ext.group(1), m_ext.group(2), m_ext.group(3).strip()
             if not d_why:
@@ -2998,36 +4077,56 @@ def cmd_new(
                 return 1
             dep_items.append({"id": d_id.strip(), "why": d_why.strip()})
 
-    ev_items: list[dict] = []
-    for raw_ev in evidence or []:
-        if ":" not in raw_ev:
-            ev_items.append({"stage": raw_ev.strip()})
-            continue
-        parts = raw_ev.split(":", 3)
-        if len(parts) < 3:
-            print(f"--evidence 格式应为 STAGE 或 STAGE:METRIC_PATH:KEY:VALUE，收到：{raw_ev}", file=sys.stderr)
-            return 1
-        item: dict = {"stage": parts[0].strip(), "metric": f"{parts[1].strip()}:{parts[2].strip()}"}
-        if len(parts) == 4:
-            item["value"] = parts[3]
-        ev_items.append(item)
+    ev_items, ev_err = _parse_ev_args(evidence)
+    if ev_err:
+        print(ev_err, file=sys.stderr)
+        return 1
 
     lines = [
         "---",
         f"id: {cid}",
-        f"statement: {_yaml_quote(statement.strip())}",
     ]
+    if k == "D":
+        lines.append(f"basis: {basis}")
+    elif k == "Q":
+        lines.append(f"status: {(q_status or 'open').strip()}")
+    lines.append(f"statement: {_yaml_quote(statement.strip())}")
     if scope.strip():
         lines.append(f"scope: {_yaml_quote(scope.strip())}")
-    if dep_items:
-        lines.append("depends_on:")
-        for d in dep_items:
-            lines.append(f"  - id: {d['id']}")
-            if "commit" in d:
-                lines.append(f"    commit: {_yaml_quote(d['commit'])}")
-            lines.append(f"    why: {_yaml_quote(d['why'])}")
-    else:
-        lines.append("depends_on: []")
+    if k == "D":
+        if sources:
+            if len(sources) == 1:
+                lines.append(f"source: {_yaml_quote(sources[0].strip())}")
+            else:
+                lines.append("source:")
+                for s in sources:
+                    lines.append(f"  - {_yaml_quote(s.strip())}")
+        if stages:
+            lines.append("stages:")
+            for st in stages:
+                lines.append(f"  - {st.strip()}")
+        if refs:
+            lines.append("refs:")
+            for rf in refs:
+                lines.append(f"  - {_yaml_quote(rf.strip())}")
+    if k == "Q":
+        lines.append("targets:")
+        for t in targets or []:
+            lines.append(f"  - {t.strip()}")
+        if resolved_by:
+            lines.append("resolved_by:")
+            for rb in resolved_by:
+                lines.append(f"  - {_yaml_quote(rb.strip())}")
+    if k != "Q":
+        if dep_items:
+            lines.append("depends_on:")
+            for d in dep_items:
+                lines.append(f"  - id: {d['id']}")
+                if "commit" in d:
+                    lines.append(f"    commit: {_yaml_quote(d['commit'])}")
+                lines.append(f"    why: {_yaml_quote(d['why'])}")
+        else:
+            lines.append("depends_on: []")
     if ev_items:
         lines.append("evidence:")
         for e in ev_items:
@@ -3036,7 +4135,7 @@ def cmd_new(
                 lines.append(f"    metric: {_yaml_quote(e['metric'])}")
             if "value" in e:
                 lines.append(f"    value: {_yaml_quote(str(e['value']))}")
-    else:
+    elif k != "Q":
         lines.append("evidence: []")
     lines += [
         f"created: {_yaml_quote(datetime.now().strftime('%Y-%m-%d'))}",
@@ -3047,6 +4146,54 @@ def cmd_new(
     target = folder / f"{cid}.md"
     atomic_write(target, "\n".join(lines))
     print(f"已创建 {target.relative_to(root)}（{cid}）")
+    return 0
+
+
+def cmd_resolve(
+    root: Path,
+    qid: str,
+    new_status: str,
+    resolved_by: list[str] | None = None,
+    evidence: list[str] | None = None,
+    cfg: Config | None = None,
+) -> int:
+    """将 Q-nnn 质疑更新为 resolved / residual_risk / open，保证闭合依据合规。"""
+    cfg = cfg or load_config(root)
+    if new_status not in ("open", "resolved", "residual_risk"):
+        print(f"目标状态只能是 open / resolved / residual_risk，收到：{new_status}", file=sys.stderr)
+        return 1
+    errs: list[str] = []
+    claims = load_claims(root, errs, cfg)
+    if qid not in claims or claims[qid].kind != "Q":
+        print(f"找不到质疑条目 {qid}", file=sys.stderr)
+        return 1
+    ev_items, ev_err = _parse_ev_args(evidence)
+    if ev_err:
+        print(ev_err, file=sys.stderr)
+        return 1
+    q = claims[qid]
+    merged_rb = list(dict.fromkeys((q.resolved_by or []) + [x.strip() for x in (resolved_by or []) if x.strip()]))
+    merged_ev = list(q.meta.get("evidence") or []) + ev_items
+    if new_status == "resolved" and not merged_rb and not merged_ev:
+        print(f"{qid}: 标为 resolved 必须提供 --resolved-by 或 --evidence", file=sys.stderr)
+        return 1
+
+    text = q.path.read_text(encoding="utf-8")
+    parts = split_frontmatter(text)
+    if parts is None:
+        print(f"{q.path} 缺少合法 YAML 头", file=sys.stderr)
+        return 1
+    head, body = parts
+    meta = yaml.safe_load(head) or {}
+    meta["status"] = new_status
+    if merged_rb:
+        meta["resolved_by"] = merged_rb
+    if merged_ev:
+        meta["evidence"] = merged_ev
+    meta["updated"] = datetime.now().strftime("%Y-%m-%d")
+    dumped = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    atomic_write(q.path, f"---\n{dumped}\n---\n{body}")
+    print(f"已将 {qid} 更新为 {new_status}（{STATUS_CN[new_status]}）")
     return 0
 
 
@@ -3280,9 +4427,9 @@ def cmd_archive_reset(root: Path, dest: str, cfg: Config | None = None) -> int:
     # 重新生成干净空索引
     empty_claims: dict[str, Claim] = {}
     graph = DvcGraph(root)
-    atomic_write(root / INDEX_FILE, index_head(root, empty_claims, [], [], [], graph=graph))
+    atomic_write(root / INDEX_FILE, index_head(root, empty_claims, [], [], [], graph=graph, cfg=cfg))
     atomic_write(root / INDEX_ALL_FILE, index(empty_claims, {}))
-    print(f"已归档 {moved_claims} 条结论到 {disp_dest}；更新水位 A={hw['A']}、C={hw['C']}、D={hw['D']}，并重建空索引")
+    print(f"已归档 {moved_claims} 条结论到 {disp_dest}；更新水位 D={hw['D']}、C={hw['C']}、Q={hw['Q']}，并重建空索引")
     return 0
 
 
@@ -3963,15 +5110,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("check", parents=[sub_common], help="检查格式、引用、指标键、依赖环与仓库卫生")
-    p.add_argument("--strict", action="store_true", help="严格模式：存在警告、过期或待验证结论时也返回退出码 1")
+    p = sub.add_parser("check", parents=[sub_common], help="检查格式、引用、指标键、依赖环、质疑闭合与论文禁 work/ 门禁")
+    p.add_argument("--strict", action="store_true", help="严格模式：存在警告、过期、未决质疑、受质疑或待验证时返回退出码 1")
 
-    p = sub.add_parser("impact", parents=[sub_common], help="列出依赖某个结论的全部下游结论")
+    p = sub.add_parser("trace", parents=[sub_common], help="纵向复审全景抽离：从 dvc.yaml + Python AST 自动反抽数据流、函数、常量与依据缺口")
+    p.add_argument("ids", nargs="*", help="目标结论/决策编号；省略时默认覆盖全部活跃 C-（或加 --paper 仅查进论文结论）")
+    p.add_argument("--paper", action="store_true", help="仅抽离论文中引用的活跃结论（%%C- 或 paper: 字段）")
+    p.add_argument("--no-stale", action="store_true", help="不查过期，快")
+    p.add_argument("--fast", action="store_true", help="快速过期检查")
+    p.add_argument("--all-funcs", action="store_true", help="不折叠 trace_ignore_funcs/paths 中的杂役函数")
+
+    p = sub.add_parser("impact", parents=[sub_common], help="列出依赖某个条目（或被某质疑影响）的全部下游")
     p.add_argument("id")
     p.add_argument("--verbose", action="store_true", help="展开全部下游与共用实验结论")
     p.add_argument("--max-depth", type=int, default=None, help="限制反向遍历最大深度")
 
-    p = sub.add_parser("stale", parents=[sub_common], help="列出证据过期、数值已变或上游结论已改的结论")
+    p = sub.add_parser("stale", parents=[sub_common], help="列出证据过期、数值已变或上游结论已改的条目")
     p.add_argument("--fast", action="store_true", help="快速模式：跳过大文件全量 DVC 哈希且不加锁")
     p.add_argument("--verbose", action="store_true", help="展开全部变更细节，不截断")
 
@@ -3979,29 +5133,42 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stale", action="store_true", help="不查过期，快")
     p.add_argument("--fast", action="store_true", help="快速过期检查（适合 pre-commit）")
 
-    p = sub.add_parser("show", parents=[sub_common], help="一条结论的状态与原因、依赖、证据、下游、论文位置")
+    p = sub.add_parser("show", parents=[sub_common], help="单条目的状态、依据、质疑、依赖、证据、下游与论文位置")
     p.add_argument("id")
     p.add_argument("--no-stale", action="store_true", help="不查过期，快")
     p.add_argument("--fast", action="store_true", help="快速过期检查")
 
-    p = sub.add_parser("ls", parents=[sub_common], help="按状态、类别、实验、文字筛选结论，每条一行")
-    p.add_argument("--status", help="已支撑 / 待验证 / 前提 / 决策 / 已撤回 / 已被替代（或英文）")
-    p.add_argument("--kind", choices=["A", "C", "D", "a", "c", "d"])
-    p.add_argument("--stage", help="证据挂在这个实验上的")
+    p = sub.add_parser("ls", parents=[sub_common], help="按状态、类别、实验、文字筛选条目，每条一行")
+    p.add_argument("--status", help="已支撑 / 有条件支撑 / 受质疑 / 待验证 / 决策 / 暂定假设 / 未决质疑 / 已解决 / 残余风险 / 已撤回 / 已被替代（或英文）")
+    p.add_argument("--kind", choices=["D", "C", "Q", "d", "c", "q"])
+    p.add_argument("--stage", help="证据或 stages 挂在这个实验上的")
     p.add_argument("--text", help="陈述里含这段文字的")
     p.add_argument("--no-stale", action="store_true", help="不查过期，快")
     p.add_argument("--fast", action="store_true", help="快速过期检查")
 
-    p = sub.add_parser("recent", parents=[sub_common], help="只读列出最近提交改过的有效结论")
+    p = sub.add_parser("recent", parents=[sub_common], help="只读列出最近提交改过的有效条目")
     p.add_argument("-n", type=int, default=RECENT_COMMITS, help=f"查看最近多少个提交，默认 {RECENT_COMMITS}")
 
-    p = sub.add_parser("new", parents=[sub_common], help="按水位自动分配编号并创建合法结论文件")
-    p.add_argument("--kind", required=True, choices=["A", "C", "D", "a", "c", "d"])
+    p = sub.add_parser("new", parents=[sub_common], help="按水位自动分配编号并创建合法 D-/C-/Q- 条目")
+    p.add_argument("--kind", required=True, choices=["D", "C", "Q", "d", "c", "q"])
     p.add_argument("--statement", required=True)
     p.add_argument("--scope", default="")
     p.add_argument("--id", dest="cid", default=None, help="手动指定编号（仍受历史水位保护）")
+    p.add_argument("--basis", choices=list(BASES), default=None, help="D- 必填依据：external / empirical / assumed")
+    p.add_argument("--source", action="append", default=[], help="D- 外部来源（文献 DOI / 教材 / 标准，可重复）")
+    p.add_argument("--stage", action="append", default=[], help="D- 覆盖的 dvc.yaml stage 名称（供 trace 对账，可重复）")
+    p.add_argument("--ref", action="append", default=[], help="D- 覆盖的代码锚点（文件 或 文件::函数，供 trace 对账，可重复）")
+    p.add_argument("--target", action="append", default=[], help="Q- 必填受质疑目标编号（可重复）")
+    p.add_argument("--status", dest="q_status", choices=["open", "resolved", "residual_risk"], default=None, help="Q- 初始状态，默认 open")
+    p.add_argument("--resolved-by", action="append", default=[], help="Q- 解决依据（新条目编号或提交哈希，可重复）")
     p.add_argument("--depends-on", action="append", default=[], help="依赖项，格式 ID:理由（可重复）")
     p.add_argument("--evidence", action="append", default=[], help="证据项，格式 STAGE 或 STAGE:METRIC:KEY:VALUE（可重复）")
+
+    p = sub.add_parser("resolve", parents=[sub_common], help="更新 Q- 质疑状态（resolved / residual_risk / open）")
+    p.add_argument("id", help="质疑编号，如 Q-001")
+    p.add_argument("--status", required=True, choices=["open", "resolved", "residual_risk"])
+    p.add_argument("--resolved-by", action="append", default=[], help="解决依据（新条目编号或提交哈希，可重复）")
+    p.add_argument("--evidence", action="append", default=[], help="反驳或修复验证证据，格式 STAGE 或 STAGE:METRIC:KEY:VALUE")
 
     p = sub.add_parser("supersede", parents=[sub_common], help="将旧结论标为 superseded 并在新结论写入 supersedes")
     p.add_argument("old_id")
@@ -4087,7 +5254,13 @@ def _run_main(argv: list[str] | None = None) -> int:
     if a.cmd == "attest-compat":
         return attest_compat(root, a.stage, a.test_cmd, a.reason, cfg=cfg)
     if a.cmd == "new":
-        return cmd_new(root, a.kind, a.statement, a.scope, a.cid, a.depends_on, a.evidence, cfg=cfg)
+        return cmd_new(
+            root, a.kind, a.statement, a.scope, a.cid, a.depends_on, a.evidence,
+            basis=a.basis, sources=a.source, stages=a.stage, refs=a.ref,
+            targets=a.target, q_status=a.q_status, resolved_by=a.resolved_by, cfg=cfg,
+        )
+    if a.cmd == "resolve":
+        return cmd_resolve(root, a.id, a.status, a.resolved_by, a.evidence, cfg=cfg)
     if a.cmd == "supersede":
         return cmd_supersede(root, a.old_id, a.new_id, cfg=cfg)
     if a.cmd == "sync-values":
@@ -4112,17 +5285,45 @@ def _run_main(argv: list[str] | None = None) -> int:
     tags = paper_tags(root, cfg)
     fast_flag = bool(getattr(a, "fast", False))
     verbose_flag = bool(getattr(a, "verbose", False))
-    with_stale_flag = a.cmd in ("show", "ls", "index") and not getattr(a, "no_stale", False)
+    with_stale_flag = a.cmd in ("show", "ls", "index", "trace") and not getattr(a, "no_stale", False)
     br = Bridge(root, claims, with_stale=with_stale_flag, cfg=cfg, fast=fast_flag, verbose=verbose_flag)
 
-    if a.cmd in ("impact", "stale") and errors:
+    if a.cmd in ("impact", "stale", "trace") and errors:
         print("注意：以下文件读取失败，结果可能不全：\n" + "\n".join(errors), file=sys.stderr)
     if a.cmd in ("show", "impact") and a.id not in claims:
         print(f"找不到 {a.id}", file=sys.stderr)
         return 1
 
+    if a.cmd == "trace":
+        if a.ids:
+            missing = [x for x in a.ids if x not in claims]
+            if missing:
+                print(f"找不到：{'、'.join(missing)}", file=sys.stderr)
+                return 1
+            seed_ids = list(a.ids)
+        elif a.paper:
+            seed_ids = sorted(
+                c.id for c in claims.values() if c.active and c.kind != "Q" and anchors(c, tags)
+            )
+            if not seed_ids:
+                print("没有找到论文中引用的活跃结论。")
+                return 0
+        else:
+            seed_ids = sorted(c.id for c in claims.values() if c.active and c.kind == "C")
+            if not seed_ids:
+                print("没有活跃的 C- 结论可供纵向抽离。")
+                return 0
+        closure = local_dep_closure(claims, seed_ids)
+        st_obj = br.status(closure)
+        for cid in sorted(closure):
+            st_obj.get(cid)
+        graph = DvcGraph(root)
+        rows = trace(root, claims, tags, seed_ids, cfg=cfg, graph=graph, br=br, all_funcs=a.all_funcs)
+        print("\n".join(rows))
+        return 0
+
     if a.cmd == "impact":
-        compute_status(claims, None, br.ext)
+        compute_status(claims, None, br.ext, br.ext_detail)
         out = impact(claims, tags, a.id, verbose=verbose_flag, max_depth=a.max_depth)
         far = br.impact_down(local_down(claims, a.id))
         if far:
@@ -4161,8 +5362,12 @@ def _run_main(argv: list[str] | None = None) -> int:
         def _cat_msg(msg: str) -> str:
             if any(k in msg for k in ("上游", "下游", "_links.yaml", "commit")):
                 return "跨仓桥接"
-            if any(k in msg for k in ("论文",)):
-                return "论文标注"
+            if any(k in msg for k in ("论文", "探索路径", "excluded_paths")):
+                return "论文门禁"
+            if any(k in msg for k in ("质疑", "targets", "resolved_by", "Q-")):
+                return "质疑/反证"
+            if any(k in msg for k in ("basis", "source")):
+                return "决策依据"
             if any(k in msg for k in (".dvcignore", "聚合", "超过阈值", "未声明在实验")):
                 return "DVC卫生"
             if any(k in msg for k in ("实验", "指标", "metric", "dvc.yaml", "value")):
@@ -4181,9 +5386,9 @@ def _run_main(argv: list[str] | None = None) -> int:
         if warnings:
             wc = Counter(_cat_msg(x) for x in warnings)
             print("警告分类：" + "、".join(f"{k} {v}" for k, v in sorted(wc.items())))
-        na = sum(1 for c in claims.values() if c.kind == "A" and c.active)
         nd = sum(1 for c in claims.values() if c.kind == "D" and c.active)
         nc = sum(1 for c in claims.values() if c.kind == "C" and c.active)
+        nq = sum(1 for c in claims.values() if c.kind == "Q" and c.active)
         extra_cov = ""
         if graph.has_dvc_yaml or graph.lock_stages:
             cov, total_locked = dvc_coverage(claims, graph)
@@ -4195,13 +5400,28 @@ def _run_main(argv: list[str] | None = None) -> int:
             st_obj = br_strict.status()
             for cid in sorted(claims):
                 st_obj.get(cid)
-            pending_c = [c.id for c in sorted(claims.values(), key=lambda x: x.id) if c.computed and c.computed[0] == "proposed"]
+            pending_c = [
+                c.id for c in sorted(claims.values(), key=lambda x: x.id)
+                if c.kind != "Q" and c.computed and c.computed[0] == "proposed"
+            ]
+            challenged_c = [
+                c.id for c in sorted(claims.values(), key=lambda x: x.id)
+                if c.kind != "Q" and c.computed and c.computed[0] == "challenged"
+            ]
+            open_qs = [
+                c.id for c in sorted(claims.values(), key=lambda x: x.id)
+                if c.kind == "Q" and c.active and c.computed and c.computed[0] == "open"
+            ]
             for sf in st_found:
                 print(f"过期：{sf}")
+            if open_qs:
+                print(f"未决质疑：{'、'.join(open_qs)}")
+            if challenged_c:
+                print(f"受质疑：{'、'.join(challenged_c)}")
             if pending_c:
                 print(f"待验证：{'、'.join(pending_c)}")
-            strict_fail = bool(warnings or st_found or pending_c)
-        print(f"共 {len(claims)} 条（前提 {na}、决策 {nd}、结论 {nc}）；错误 {len(errors)} 个，警告 {len(warnings)} 个{extra_cov}")
+            strict_fail = bool(warnings or st_found or pending_c or challenged_c or open_qs)
+        print(f"共 {len(claims)} 条（决策 {nd}、结论 {nc}、质疑 {nq}）；错误 {len(errors)} 个，警告 {len(warnings)} 个{extra_cov}")
         return 1 if (errors or strict_fail) else 0
 
     # index
@@ -4211,12 +5431,15 @@ def _run_main(argv: list[str] | None = None) -> int:
         st_obj.get(cid)
     if found is not None:
         found = list(found) + br.ext_stale()
-    atomic_write(root / INDEX_FILE, index_head(root, claims, errors, warnings, found, graph=graph, fast=fast_flag))
+    atomic_write(root / INDEX_FILE, index_head(root, claims, errors, warnings, found, graph=graph, fast=fast_flag, cfg=cfg))
     atomic_write(root / INDEX_ALL_FILE, index(claims, paper_sections(root, cfg)))
-    pending = sum(1 for c in claims.values() if c.computed and c.computed[0] == "proposed")
+    pending = sum(1 for c in claims.values() if c.kind != "Q" and c.computed and c.computed[0] == "proposed")
+    challenged = sum(1 for c in claims.values() if c.kind != "Q" and c.computed and c.computed[0] == "challenged")
+    open_q_cnt = sum(1 for c in claims.values() if c.kind == "Q" and c.active and c.computed and c.computed[0] == "open")
     print(
         f"已更新 {INDEX_FILE}、{INDEX_ALL_FILE}：{len(claims)} 条，"
-        f"待处理 {len(errors) + len(warnings) + len(found or [])} 项，待验证 {pending} 条"
+        f"待处理 {len(errors) + len(warnings) + len(found or []) + open_q_cnt} 项，"
+        f"受质疑 {challenged} 条，待验证 {pending} 条"
     )
     return 0
 

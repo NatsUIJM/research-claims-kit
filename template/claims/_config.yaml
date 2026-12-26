@@ -1,11 +1,26 @@
-# 结论台账项目配置（可选；缺省字段回退至内置默认值）
+# 结论台账项目配置 v2（可选；缺省字段回退至内置默认值）
 # 文件名以 _ 开头，不会被当作结论条目读取。
+
+# 研究范围边界（固定打印在 RESEARCH.md 顶部，防上下文压缩后跑偏深挖）
+project_scope: ""
+out_of_scope: []
 
 # 结论文件目录（相对仓库根）
 claims_dir: claims
 
-# 论文/文档目录（export/import 与 LaTeX 标注扫描范围）
+# 论文/文档目录（export/import、LaTeX 标注与上论文门禁扫描范围）
 paper_dir: paper
+
+# 禁止进论文结论（%C- 或 paper: 字段引用）关联的探索目录前缀
+excluded_paths:
+  - work
+
+# claims.py trace 纵向抽离时默认折叠的工程杂役函数名与路径（加 --all-funcs 可展开）
+trace_ignore_funcs:
+  - main
+  - parse_args
+  - _build_parser
+trace_ignore_paths: []
 
 # 非 DVC 作业 runinfo 与 accept --strict-repo 核对的源文件范围
 source_paths:
