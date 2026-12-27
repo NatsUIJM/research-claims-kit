@@ -15,9 +15,10 @@ paper_dir: paper
 excluded_paths:
   - work
 
-# claims.py trace 纵向抽离时默认折叠的工程杂役函数名与路径（加 --all-funcs 可展开）
+# claims.py trace 纵向抽离时严格折叠的杂役函数名与路径（加 --all-funcs 可展开）
+# 说明：默认仅折叠参数解析胶水，不默认隐藏 main（以防脚本主流程硬编码常数）；
+# trace_ignore_paths 支持路径前缀或 glob 通配符（如 "**/make_*figs*.py"）。
 trace_ignore_funcs:
-  - main
   - parse_args
   - _build_parser
 trace_ignore_paths: []

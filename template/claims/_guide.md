@@ -28,22 +28,23 @@ v2 废弃冗余的 `A-` 前缀，收敛为 **3 类平级条目**（`D- / C- / Q-
 - **必填 `targets`**：受质疑的 `D-`/`C-` 编号列表；质疑不能写入 `depends_on`。
 - **三种生命周期状态**：
   - `open`（默认）：阻断目标及全部下游 `C-`（置为「受质疑」），`check --strict` 返回 `1`；
-  - `resolved`：必须附 `evidence` 或 `resolved_by`（有效新条目编号或 7–40 位提交哈希）；若解决所依赖的 DVC 证据过期或 `resolved_by` 条目失效，**引擎自动将其重开为 `open`**；
+  - `resolved`：附 `evidence` 或 `resolved_by`（二者满足其一即可；`resolved_by` 填独立新条目编号或真实存在的 7–40 位 git 提交哈希，严禁指向自身 `targets` 或其下游以免自指死锁；原地修 Bug 直接挂新 DVC `evidence` 或修复 commit 即可）。若解决所依赖的 DVC 证据过期或 `resolved_by` 条目失效，**引擎自动将其重开为 `open`**；
   - `residual_risk`：解除阻断防死循环，但自动在 `RESEARCH.md` 首页高亮曝光并将受影响 `C-` 染为「有条件支撑」。
 
 ## 2. 纵向复审工作流（`claims.py trace` + 四条实操标尺）
 
 平时探索期零手填函数账；在**工程小算例冒烟定型**或**论文收口成文前**运行：
 ```bash
-uv run -p 3.13 tools/claims.py trace --paper          # 全篇进论文结论
-uv run -p 3.13 tools/claims.py trace C-012            # 指定结论
-uv run -p 3.13 tools/claims.py trace C-012 --all-funcs # 展开全部函数（含杂役函数）
+uv run -p 3.13 tools/claims.py trace --paper              # 全篇进论文结论（含顶部热点 Top-10）
+uv run -p 3.13 tools/claims.py trace --paper --summary    # 重型仓库先看覆盖汇总、热点 Top-10 与风险
+uv run -p 3.13 tools/claims.py trace --paper --diff <ref> # 增量复审：仅列相对 <ref> 新增/改动函数与新增常量
+uv run -p 3.13 tools/claims.py trace C-012 --all-funcs    # 展开全部函数（含忽略列表中的杂役函数）
 ```
-`trace` 联合 `dvc.yaml` 传递闭包与 Python 标准库 `ast`，自动输出四段纵向复审底稿：
-1. **流程与数据流（Stage ↔ Data）**：按拓扑序展示输入/输出数据与入口脚本（便于一眼识别跨代模型混用），标出未关联 `D-` 的 `⚠ 流程待复审` stage；
-2. **本仓函数与非平凡常量**：从入口脚本沿本仓 `import` 递归抽离实际调用的本仓函数与非平凡数值常量（非 Python 如 `.m` 诚实回退至文件/顶层函数级），标出未覆盖的 `⚠ 函数待复审`；
-3. **参数与指标证据**：列出 `dvc.yaml` 引用的全部 `params` 当前值及指标快照；
-4. **风险、假设与未决质疑**：汇总未决 `Q-`、残余风险、暂定假设、失效 `refs` 与探索路径违例。
+`trace` 联合 `dvc.yaml` 传递闭包与 Python 标准库 `ast`（含函数体内延迟 `import` 与轻量回调符号追踪），自动输出纵审底稿（保持退出码 `0` 作复审底稿，硬门禁由 `check --strict` 与 `Q-` 承担）：
+1. **概览与复审热点**：汇总阶段覆盖、函数级精覆盖（`✓`）/文件级通配（`~`）/未覆盖（`⚠`）计数，以及常量最密集函数 Top-10；
+2. **流程与数据流（Stage ↔ Data）**：按拓扑序展示输入/输出数据与入口脚本（便于一眼识别跨代模型混用），标出未关联 `D-` 的 `⚠ 流程待复审` stage；
+3. **本仓函数与非平凡常量**：从入口脚本沿本仓 `import` 递归抽离实际调用的本仓函数与非平凡数值常量（非 Python 如 `.m`/`.cpp` 按文件/顶层函数级列出），明确区分 `✓（函数级）`、`~（文件级通配）` 与 `⚠ 函数无 D- 覆盖`；
+4. **参数、指标与风险质疑**：列出 `dvc.yaml` 引用的全部 `params` 当前值、指标快照，以及未决 `Q-`、残余风险、暂定假设、失效 `refs` 与探索路径违例。
 
 复审者（人工或独立只读审查 Agent）对照 4 条标尺逐项处置标 `⚠` 项：
 - **标准件** → 查到靠谱教材/顶刊文献即补 `D-(external)` 停手，严禁在 `out_of_scope` 方向跑偏；
@@ -58,8 +59,8 @@ uv run -p 3.13 tools/claims.py trace C-012 --all-funcs # 展开全部函数（�
 | `project_scope` | `""` | 1–2 行核心研究范围，固定显示在 `RESEARCH.md` 顶部防压缩跑偏 |
 | `out_of_scope` | `[]` | 明确不做项列表，固定显示在 `RESEARCH.md` 顶部 |
 | `excluded_paths` | `["work"]` | 禁止进论文结论关联的探索目录前缀 |
-| `trace_ignore_funcs` | `["main", "parse_args", "_build_parser"]` | `trace` 默认折叠的杂役函数名 |
-| `trace_ignore_paths` | `[]` | `trace` 默认折叠的工程杂役路径 |
+| `trace_ignore_funcs` | `["parse_args", "_build_parser"]` | `trace` 严格折叠的杂役函数名（不默认隐藏 `main`） |
+| `trace_ignore_paths` | `[]` | `trace` 严格折叠的杂役路径（支持前缀与 glob，如 `**/make_*figs*.py`） |
 | `claims_dir` | `"claims"` | 结论文件目录 |
 | `paper_dir` | `"paper"` | 文档/论文目录 |
 | `source_paths` | `["code", "data", "params.yaml", "dvc.yaml"]` | 非 DVC `runinfo` 与 `accept --strict-repo` 核对范围 |

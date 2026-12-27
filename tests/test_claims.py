@@ -1563,20 +1563,21 @@ def test_v2_scope_block_and_trace_ast_reverse_extraction(repo):
     assert "## 研究范围边界" in head and "仅研究静态 N-1 安全边界计算" in head and "暂态功角稳定；通信延时建模" in head, head
     assert head.index("## 研究范围边界") < head.index("## 待处理")
 
-    # 2) trace C-060：默认折叠无常量杂役函数、抽离非平凡常量（且 -2.5 不重复出 2.5）、标出未覆盖缺口、支持 .m 回退
+    # 2) trace C-060：默认仅折叠 parse_args（不默认藏 main）、抽离非平凡常量（且 -2.5 不重复出 2.5）、标出未覆盖缺口、支持 .m 回退
     r_tr = claims(repo, "trace", "C-060")
     assert r_tr.returncode == 0, r_tr.stdout + r_tr.stderr
     out = r_tr.stdout
     assert "核心范围：仅研究静态 N-1 安全边界计算" in out, out
+    assert "## 概览与复审热点" in out, out
     assert "[s_pipe]" in out and "⚠ 流程无 D- 依据（待复审）" in out, out
     assert "`code/math_lib.py::compute_margin`" in out and "0.73, -2.5" in out, out
     assert ", 2.5]" not in out and "helper_unused" not in out, out
-    assert "`code/pipeline.py::main`" not in out and "`code/pipeline.py::parse_args`" not in out, out
+    assert "`code/pipeline.py::main`" in out and "`code/pipeline.py::parse_args`" not in out, out
     assert "`code/legacy.m::calc_bus_split`" in out and "非 Python 脚本" in out, out
     assert "参数 `params.yaml:model.tol` = `0.005`" in out, out
     assert "⚠ 函数无 D- 覆盖（待复审）" in out, out
 
-    # 3) --all-funcs 展开被折叠的 main / parse_args
+    # 3) --all-funcs 展开被折叠的 parse_args
     r_all = claims(repo, "trace", "C-060", "--all-funcs")
     assert r_all.returncode == 0 and "`code/pipeline.py::main`" in r_all.stdout and "`code/pipeline.py::parse_args`" in r_all.stdout, r_all.stdout
 
@@ -1591,7 +1592,222 @@ def test_v2_scope_block_and_trace_ast_reverse_extraction(repo):
     assert r_paper.returncode == 0, r_paper.stdout + r_paper.stderr
     pout = r_paper.stdout
     assert "D-060[assumed ✓]" in pout, pout
-    assert "✓ D-060[assumed]" in pout, pout
+    assert "✓ D-060[assumed]（函数级）" in pout, pout
     assert "⚠ 暂定假设 D-060：D-060 的陈述 [边界: 仅 case39]" in pout, pout
     assert "D-060 的 refs 失效：`code/math_lib.py::ghost_fn` 不存在" in pout, pout
+
+
+# ============================================================================
+# v2.1 实战修复测试（refs 粒度 / 严格忽略与无截断 / 函数内导入 / Q- 自指与真哈希 / 热点与 --diff）
+# ============================================================================
+
+
+def test_v2_1_refs_granularity_strict_ignore_and_no_const_truncation(repo):
+    """v2.1: 区分函数级 ✓ 与文件级通配 ~；trace_ignore_funcs 含常量亦严格生效；trace_ignore_paths 支持 glob；常量不被 [:8] 截断。"""
+    write(repo / "claims/_config.yaml", (
+        "trace_ignore_funcs:\n"
+        "  - parse_args\n"
+        "  - main\n"
+        "  - style_ax\n"
+        "trace_ignore_paths:\n"
+        "  - \"**/make_*figs*.py\"\n"
+    ))
+    write(repo / "code/viz/make_demo_figs.py", (
+        "def plot_curve():\n"
+        "    dpi = 300\n"
+        "    alpha = 0.72\n"
+        "    return dpi + alpha\n"
+    ))
+    write(repo / "code/algo.py", (
+        "import json, os\n"
+        "from viz.make_demo_figs import plot_curve\n\n"
+        "def style_ax():\n"
+        "    return 0.55 + 14.5\n\n"
+        "def core_fn():\n"
+        "    vals = [11.1, 12.2, 13.3, 14.4, 15.5, 16.6, 17.7, 18.8, 19.9, 20.1, 21.2, 22.3]\n"
+        "    return sum(vals)\n\n"
+        "def extra_fn():\n"
+        "    return 0.42\n\n"
+        "def main():\n"
+        "    seed = 20261227\n"
+        "    style_ax()\n"
+        "    plot_curve()\n"
+        "    v = round(core_fn() + extra_fn() + seed * 0, 2)\n"
+        "    os.makedirs('results/algo', exist_ok=True)\n"
+        "    json.dump({'v': v}, open('results/algo/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ))
+    sh(DVC + ["stage", "add", "-q", "-n", "s_algo", "-d", "code/algo.py", "-d", "code/viz/make_demo_figs.py",
+              "-M", "results/algo/m.json", "python3 code/algo.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_algo"], repo)
+    # D-070 只写文件级路径，D-071 只精确点名 core_fn
+    decision(repo, "D-070", basis="empirical", source="", stage="s_algo", value="200.42",
+             extra='refs:\n  - "code/algo.py"\n')
+    decision(repo, "D-071", basis="empirical", source="", stage="s_algo", value="200.42",
+             extra='refs:\n  - "code/algo.py::core_fn"\n')
+    write(repo / "claims/C-070.md",
+          "---\nid: C-070\nstatement: 粒度与忽略验证\ndepends_on:\n  - id: D-070\n    why: 文件级\n  - id: D-071\n    why: 函数级\n"
+          "evidence:\n  - stage: s_algo\n    metric: results/algo/m.json:v\n    value: \"200.42\"\n---\n")
+
+    r = claims(repo, "trace", "C-070", "--no-stale")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout
+    # 1) 严格忽略：含常量的 main / style_ax 以及 glob 命中的 make_demo_figs.py 全部从函数列表隐藏
+    func_sec = out.split("## 2. 本仓函数与非平凡常量")[1]
+    assert "`code/algo.py::main`" not in out and "`code/algo.py::style_ax`" not in out, out
+    assert "plot_curve" not in out and "make_demo_figs.py" not in func_sec, out
+    # 2) 函数级 ✓ 与文件级通配 ~ 明确区分
+    assert "✓ D-071[empirical]（函数级）" in out, out
+    assert "~ D-070[empirical]（文件级通配）" in out, out
+    assert "函数级精覆盖 1 / 文件级通配 1 / 未覆盖 0 / 共 2 项" in out, out
+    # 3) 12 个常量全部展示，第 9-12 个不被 [:8] 吞掉
+    assert "19.9, 20.1, 21.2, 22.3" in out, out
+
+    # 4) --all-funcs 展开被忽略函数与 glob 路径
+    r_all = claims(repo, "trace", "C-070", "--no-stale", "--all-funcs")
+    assert r_all.returncode == 0
+    for sym in ("`code/algo.py::main`", "`code/algo.py::style_ax`", "`code/viz/make_demo_figs.py::plot_curve`"):
+        assert sym in r_all.stdout, (sym, r_all.stdout)
+
+
+def test_v2_1_local_imports_submodule_and_callback_ast(repo):
+    """v2.1: 函数体内延迟 import（含带 __init__.py 的子模块导入）、高阶回调符号捕获与 .cpp 依赖文件可见。"""
+    write(repo / "code/pkg/__init__.py", "PKG_VER = 1\n")
+    write(repo / "code/pkg/submod.py", "def sub_calc(x):\n    return x * 0.618\n")
+    write(repo / "code/pkg/lazy_lib.py", (
+        "def lazy_kernel(x):\n"
+        "    return x * 0.314\n\n"
+        "def cb_worker(x):\n"
+        "    return x + 2.718\n"
+    ))
+    write(repo / "code/ext.cpp", "double fast_op(double x) { return x * 1.5; }\n")
+    write(repo / "code/run_lazy.py", (
+        "import json, os, sys\n"
+        "sys.path.insert(0, 'code')\n\n"
+        "def run_step():\n"
+        "    from pkg import submod\n"
+        "    from pkg.lazy_lib import lazy_kernel, cb_worker\n"
+        "    dispatch = {'w': cb_worker}\n"
+        "    v = round(submod.sub_calc(1) + lazy_kernel(1) + list(map(dispatch['w'], [1]))[0], 3)\n"
+        "    return v\n\n"
+        "def main():\n"
+        "    v = run_step()\n"
+        "    os.makedirs('results/lazy', exist_ok=True)\n"
+        "    json.dump({'v': v}, open('results/lazy/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ))
+    sh(DVC + ["stage", "add", "-q", "-n", "s_lazy", "-d", "code/run_lazy.py", "-d", "code/ext.cpp",
+              "-M", "results/lazy/m.json", "python3 code/run_lazy.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_lazy"], repo)
+    write(repo / "claims/C-075.md",
+          "---\nid: C-075\nstatement: 延迟导入与回调验证\ndepends_on: []\n"
+          "evidence:\n  - stage: s_lazy\n    metric: results/lazy/m.json:v\n    value: \"4.65\"\n---\n")
+
+    r = claims(repo, "trace", "C-075", "--no-stale")
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout
+    assert "`code/pkg/submod.py::sub_calc`" in out and "0.618" in out, out
+    assert "`code/pkg/lazy_lib.py::lazy_kernel`" in out and "0.314" in out, out
+    assert "`code/pkg/lazy_lib.py::cb_worker`" in out and "2.718" in out, out
+    assert "`code/ext.cpp`" in out and "非 Python 文件" in out, out
+
+
+def test_v2_1_q_self_reference_fake_commit_and_memo_isolation(repo):
+    """v2.1: Q- resolved_by 拦截自指/下游闭环、git cat-file 验真 commit 哈希、Status 破环不污染 memo、原地修复单凭 evidence 即可闭环。"""
+    assert claims(repo, "new", "--kind", "Q", "--target", "C-009", "--statement", "核查原地修复闭环").returncode == 0
+
+    # 1) CLI resolve 拒绝指向自身 target、下游、及伪造 commit hash
+    r_self = claims(repo, "resolve", "Q-001", "--status", "resolved", "--resolved-by", "C-009")
+    assert r_self.returncode == 1 and "自指死锁" in r_self.stderr, r_self.stderr
+    r_down = claims(repo, "resolve", "Q-001", "--status", "resolved", "--resolved-by", "C-012")
+    assert r_down.returncode == 1 and "自指死锁" in r_down.stderr, r_down.stderr
+    r_fake = claims(repo, "resolve", "Q-001", "--status", "resolved", "--resolved-by", "deadbeef")
+    assert r_fake.returncode == 1 and "在当前 git 仓库中不存在" in r_fake.stderr, r_fake.stderr
+
+    # 2) 手改写入自指与伪造哈希：check 全部拦截，且 show 与求值顺序无关（不污染 memo）
+    question(repo, "Q-001", ["C-009"], status="resolved", resolved_by=["C-009"])
+    question(repo, "Q-002", ["C-020"], status="resolved", resolved_by=["abcdef1"])
+    r_chk = claims(repo, "check")
+    assert r_chk.returncode == 1
+    assert "Q-001: resolved_by 不能指向自身质疑目标 C-009" in r_chk.stdout, r_chk.stdout
+    assert "Q-002: resolved_by 中的提交哈希「abcdef1」在当前 git 仓库中不存在" in r_chk.stdout, r_chk.stdout
+    assert "未决质疑：解决依据未满足：C-009(自指闭环)" in claims(repo, "show", "Q-001", "--no-stale").stdout
+    assert "# C-009（受质疑：存在未决质疑 Q-001）" in claims(repo, "show", "C-009", "--no-stale").stdout
+
+    # 3) 仅凭通过校验的 DVC evidence（无需 resolved_by）或真实 git HEAD 哈希均可干净闭环
+    (repo / "claims/Q-002.md").unlink()
+    question(repo, "Q-001", ["C-009"], status="resolved", stage="exp14", value="0.82")
+    assert claims(repo, "check", "--strict").returncode == 0
+    assert "# C-009（已支撑）" in claims(repo, "show", "C-009").stdout
+
+    real_head = sh(["git", "rev-parse", "--short=10", "HEAD"], repo).stdout.strip()
+    question(repo, "Q-001", ["C-009"], status="open")
+    r_ok = claims(repo, "resolve", "Q-001", "--status", "resolved", "--resolved-by", real_head)
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert claims(repo, "check", "--strict").returncode == 0
+
+
+def test_v2_1_trace_summary_hotspots_and_incremental_diff(repo):
+    """v2.1: trace --summary 热点 Top-10 摘要与 --diff <ref> AST 语义增量复审（免疫纯行号偏移）。"""
+    write(repo / "code/inc.py", (
+        "import json, os\n\n"
+        "def stable_fn():\n"
+        "    return 11.1 + 22.2\n\n"
+        "def evolve_fn():\n"
+        "    return 3.14\n\n"
+        "def main():\n"
+        "    v = round(stable_fn() + evolve_fn(), 2)\n"
+        "    os.makedirs('results/inc', exist_ok=True)\n"
+        "    json.dump({'v': v}, open('results/inc/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ))
+    sh(DVC + ["stage", "add", "-q", "-n", "s_inc", "-d", "code/inc.py",
+              "-M", "results/inc/m.json", "python3 code/inc.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_inc"], repo)
+    write(repo / "claims/C-090.md",
+          "---\nid: C-090\nstatement: 增量复审测试\ndepends_on: []\n"
+          "evidence:\n  - stage: s_inc\n    metric: results/inc/m.json:v\n    value: \"36.44\"\n---\n")
+    base_commit = commit_all(repo, "baseline for trace diff")
+
+    # 1) 纯注释与空行移动 stable_fn 位置（AST 不变），修改 evolve_fn 常量并新增 brand_new_fn
+    write(repo / "code/inc.py", (
+        "import json, os\n"
+        "# 新增几行注释导致下方行号整体偏移\n\n\n"
+        "def stable_fn():\n"
+        "    return 11.1 + 22.2\n\n"
+        "def brand_new_fn():\n"
+        "    return 42.5\n\n"
+        "def evolve_fn():\n"
+        "    return 6.28 + 9.81 + brand_new_fn()\n\n"
+        "def main():\n"
+        "    v = round(stable_fn() + evolve_fn(), 2)\n"
+        "    os.makedirs('results/inc', exist_ok=True)\n"
+        "    json.dump({'v': v}, open('results/inc/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    ))
+
+    # 2) --summary 输出热点 Top-10 且不含冗长的逐 stage/逐函数全表
+    r_sum = claims(repo, "trace", "C-090", "--no-stale", "--summary")
+    assert r_sum.returncode == 0, r_sum.stdout + r_sum.stderr
+    assert "## 概览与复审热点" in r_sum.stdout and "常量最密集函数 Top-10" in r_sum.stdout, r_sum.stdout
+    assert "## 1. 流程与数据流" not in r_sum.stdout and "## 2. 本仓函数与非平凡常量" not in r_sum.stdout, r_sum.stdout
+
+    # 3) --diff <base_commit>：跳过纯行号偏移的 stable_fn，精准报出 evolve_fn 的增删常量与 brand_new_fn 新增
+    r_diff = claims(repo, "trace", "C-090", "--no-stale", "--diff", base_commit)
+    assert r_diff.returncode == 0, r_diff.stdout + r_diff.stderr
+    dout = r_diff.stdout
+    assert f"## 增量复审（相对 `{base_commit}`）" in dout, dout
+    assert "stable_fn" not in dout.split("## 增量复审")[1], dout
+    assert "[改动]" in dout and "`code/inc.py::evolve_fn`" in dout, dout
+    assert "新增常量: [6.28, 9.81]" in dout and "删去常量: [3.14]" in dout, dout
+    assert "[新增]" in dout and "`code/inc.py::brand_new_fn`" in dout and "新增常量: [42.5]" in dout, dout
+
+    # 4) --diff 指向不存在的 ref 时退出码 1
+    r_bad_ref = claims(repo, "trace", "C-090", "--no-stale", "--diff", "nonexistent_ref_xyz")
+    assert r_bad_ref.returncode == 1 and "不存在" in r_bad_ref.stderr, r_bad_ref.stderr
+
 

@@ -7,7 +7,7 @@
 
 在研究仓库根目录运行（脚本头部已声明 PEP 723 依赖）：
   uv run -p 3.13 tools/claims.py check [--strict]
-  uv run -p 3.13 tools/claims.py trace [ids...] [--paper] [--no-stale] [--fast] [--all-funcs]
+  uv run -p 3.13 tools/claims.py trace [ids...] [--paper] [--summary] [--diff REF] [--no-stale] [--fast] [--all-funcs]
   uv run -p 3.13 tools/claims.py impact C-009 [--verbose] [--max-depth N]
   uv run -p 3.13 tools/claims.py stale [--fast] [--verbose]
   uv run -p 3.13 tools/claims.py index [--no-stale] [--fast]
@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ast
 import difflib
+import fnmatch
 import hashlib
 import importlib.util
 import io
@@ -56,7 +57,7 @@ from collections import Counter, deque
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 try:
@@ -190,7 +191,8 @@ ALLOWED_META_KEYS = frozenset({
     "created", "updated", "tags", "note",
 })
 EXCLUDED_PATHS = ["work"]
-TRACE_IGNORE_FUNCS = ["main", "parse_args", "_build_parser"]
+TRACE_IGNORE_FUNCS = ["parse_args", "_build_parser"]
+TRACE_CONST_DISPLAY_CAP = 50
 TRIVIAL_CONSTANTS = frozenset({-1, 0, 1, 2, -1.0, 0.0, 1.0, 2.0, 0.5, 100, 100.0})
 SKIP_HASH_DIRS = frozenset({"__pycache__", ".git", ".dvc"})
 SKIP_HASH_SUFFIXES = (".pyc", ".pyo")
@@ -386,6 +388,24 @@ def git_bytes(root: Path, *args: str) -> bytes:
 def git_files(root: Path, *args: str) -> list[str]:
     """git 的 -z 输出按 NUL 切开；非 ASCII 路径不会被转义。"""
     return [x for x in git(root, *args).stdout.split("\0") if x]
+
+
+def _git_commit_exists(root: Path, rev: str) -> bool | None:
+    """检查 rev 是否为当前 git 仓库真实存在的提交；非 git 目录返回 None。"""
+    if git(root, "rev-parse", "--git-dir").returncode != 0:
+        return None
+    return git(root, "cat-file", "-e", f"{rev}^{{commit}}").returncode == 0
+
+
+def _matches_ignore_path(rel: str, pat: str) -> bool:
+    """支持目录/文件前缀匹配与 glob 通配符（如 **/make_*figs*.py）。"""
+    nrel = norm_rel(rel)
+    npat = norm_rel(pat)
+    if not npat:
+        return False
+    if any(ch in npat for ch in "*?["):
+        return fnmatch.fnmatch(nrel, npat) or PurePosixPath(nrel).match(npat)
+    return path_overlaps(nrel, npat)
 
 
 def dvc_cmd() -> list[str]:
@@ -1850,10 +1870,16 @@ class Status:
             None if found is None else {m.group() for x in found if (m := re.match(r"[DCQ]-\d{3,}", x))}
         )
         self._target_qs: dict[str, list[str]] = {}
+        self._q_affected_cache: dict[str, set[str]] = {}
         for cid, c in sorted(claims.items()):
             if c.kind == "Q" and c.active:
                 for t in c.targets:
                     self._target_qs.setdefault(t, []).append(cid)
+
+    def _q_affected(self, qid: str) -> set[str]:
+        if qid not in self._q_affected_cache:
+            self._q_affected_cache[qid] = local_down(self.claims, qid)
+        return self._q_affected_cache[qid]
 
     def add_stale(self, found: list[str]) -> None:
         if self.stale_ids is None:
@@ -1864,10 +1890,11 @@ class Status:
         self.memo.clear()
         self.taint_memo.clear()
 
-    def _eval_q(self, qid: str, seen: frozenset[str]) -> tuple[str, str]:
+    def _eval_q_inner(self, qid: str, seen: frozenset[str]) -> tuple[tuple[str, str], bool]:
         if qid in self.memo:
-            return self.memo[qid]
+            return self.memo[qid], False
         q = self.claims[qid]
+        hit_cycle = False
         if not q.active:
             r = (q.status, "")
         elif q.q_status == "open":
@@ -1879,13 +1906,20 @@ class Status:
                 r = ("open", "解决证据已过期或数值已变（见 stale）")
             else:
                 bad_res: list[str] = []
+                affected = self._q_affected(qid)
                 for rid in q.resolved_by:
                     if rid in self.claims:
                         rc = self.claims[rid]
                         if not rc.active:
                             bad_res.append(f"{rid}({STATUS_CN[rc.status]})")
-                        elif rid not in seen:
-                            rst, _ = self.get(rid, seen | {qid})
+                        elif rid in affected:
+                            bad_res.append(f"{rid}(自指闭环)")
+                        elif rid in seen:
+                            hit_cycle = True
+                            bad_res.append(f"{rid}(循环自指)")
+                        else:
+                            (rst, _), _, child_cyc = self._get_inner(rid, seen | {qid})
+                            hit_cycle = hit_cycle or child_cyc
                             if rst not in VALID_DEP_STATES:
                                 bad_res.append(f"{rid}({STATUS_CN.get(rst, rst)})")
                 if bad_res:
@@ -1894,10 +1928,15 @@ class Status:
                     r = ("resolved", "")
         else:
             r = ("open", f"未知质疑状态 {q.q_status}")
-        self.memo[qid] = r
-        self.taint_memo[qid] = (frozenset(), frozenset(), frozenset())
-        q.computed = r
-        return r
+        if not hit_cycle:
+            self.memo[qid] = r
+            self.taint_memo[qid] = (frozenset(), frozenset(), frozenset())
+        if not seen or not hit_cycle:
+            q.computed = r
+        return r, hit_cycle
+
+    def _eval_q(self, qid: str, seen: frozenset[str]) -> tuple[str, str]:
+        return self._eval_q_inner(qid, seen)[0]
 
     def _fmt_taints(self, assumed: set[str], risks: set[str]) -> str:
         parts: list[str] = []
@@ -1907,28 +1946,35 @@ class Status:
             parts.append(f"含残余风险 {'、'.join(sorted(risks))}")
         return "；".join(parts)
 
-    def get(self, cid: str, seen: frozenset = frozenset()) -> tuple[str, str]:
+    def _get_inner(
+        self, cid: str, seen: frozenset[str] = frozenset(),
+    ) -> tuple[tuple[str, str], tuple[frozenset[str], frozenset[str], frozenset[str]], bool]:
         if cid in self.memo:
-            return self.memo[cid]
+            return self.memo[cid], self.taint_memo[cid], False
         c = self.claims[cid]
         if c.kind == "Q":
-            return self._eval_q(cid, seen)
+            r, cyc = self._eval_q_inner(cid, seen)
+            return r, (frozenset(), frozenset(), frozenset()), cyc
         if not c.active:
             r = (c.status, "")
+            taint_empty = (frozenset(), frozenset(), frozenset())
             self.memo[cid] = r
-            self.taint_memo[cid] = (frozenset(), frozenset(), frozenset())
+            self.taint_memo[cid] = taint_empty
             c.computed = r
             c.taints = {"assumed": set(), "residual_risk": set()}
             c.open_questions = set()
-            return r
+            return r, taint_empty, False
 
+        hit_cycle = False
         # 收集直接挂在本节点上的 Q-
         open_qs: set[str] = set()
         risk_qs: set[str] = set()
         for qid in self._target_qs.get(cid, ()):
             if qid in seen:
+                hit_cycle = True
                 continue
-            qst, _ = self._eval_q(qid, seen | {cid})
+            (qst, _), child_cyc = self._eval_q_inner(qid, seen | {cid})
+            hit_cycle = hit_cycle or child_cyc
             if qst == "open":
                 open_qs.add(qid)
             elif qst == "residual_risk":
@@ -1958,13 +2004,16 @@ class Status:
                     ok, why = self.ext(x, seen) if self.ext else (False, f"{d} 的上游未读取")
                     if not ok:
                         other_errs.append(why)
-            elif d not in self.claims or d in seen:
+            elif d not in self.claims:
+                bad_deps.append(d)
+            elif d in seen:
+                hit_cycle = True
                 bad_deps.append(d)
             elif self.claims[d].kind == "Q":
                 bad_deps.append(d)
             else:
-                dst, _ = self.get(d, seen | {cid})
-                u_ass, u_risk, u_oqs = self.taint_memo.get(d, (frozenset(), frozenset(), frozenset()))
+                (dst, _), (u_ass, u_risk, u_oqs), child_cyc = self._get_inner(d, seen | {cid})
+                hit_cycle = hit_cycle or child_cyc
                 assumed_set.update(u_ass)
                 risk_qs.update(u_risk)
                 if dst == "challenged":
@@ -2018,12 +2067,18 @@ class Status:
             else:
                 r = ("supported", "")
 
-        self.memo[cid] = r
-        self.taint_memo[cid] = (frozenset(assumed_set), frozenset(risk_qs), frozenset(open_qs))
-        c.computed = r
-        c.taints = {"assumed": set(assumed_set), "residual_risk": set(risk_qs)}
-        c.open_questions = set(open_qs)
-        return r
+        taint_t = (frozenset(assumed_set), frozenset(risk_qs), frozenset(open_qs))
+        if not hit_cycle:
+            self.memo[cid] = r
+            self.taint_memo[cid] = taint_t
+        if not seen or not hit_cycle:
+            c.computed = r
+            c.taints = {"assumed": set(assumed_set), "residual_risk": set(risk_qs)}
+            c.open_questions = set(open_qs)
+        return r, taint_t, hit_cycle
+
+    def get(self, cid: str, seen: frozenset = frozenset()) -> tuple[str, str]:
+        return self._get_inner(cid, seen)[0]
 
 
 def compute_status(claims: dict[str, Claim], found: list[str] | None, ext=None, ext_detail=None) -> Status:
@@ -2435,11 +2490,26 @@ def check(
                         errors.append(f"{c.id}: targets 中的 {tid} 是质疑节点，建议直接指向对应 D-/C-")
             if c.active and c.q_status == "resolved":
                 if not c.evidence and not c.resolved_by:
-                    errors.append(f"{c.id}: status=resolved 必须提供 evidence 或 resolved_by（新条目编号或提交哈希）")
+                    errors.append(f"{c.id}: status=resolved 必须提供 evidence 或 resolved_by（新条目编号或提交哈希，二者满足其一即可）")
+                q_affected = local_down(claims, c.id)
                 for rid in c.resolved_by:
                     if rid == c.id:
                         errors.append(f"{c.id}: resolved_by 不能指向自身")
-                    elif not (rid in claims or HEX_COMMIT_RE.fullmatch(rid)):
+                    elif rid in claims:
+                        if rid in c.targets:
+                            errors.append(
+                                f"{c.id}: resolved_by 不能指向自身质疑目标 {rid}（会造成自指死锁；"
+                                "原地修复请直接挂验证 evidence 或填真实修复提交哈希，不必重复填原条目）"
+                            )
+                        elif rid in q_affected:
+                            errors.append(
+                                f"{c.id}: resolved_by 中的 {rid} 位于被质疑目标的下游（会造成循环死锁；"
+                                "原地修复请直接挂验证 evidence 或填真实修复提交哈希，或用独立新条目替代）"
+                            )
+                    elif HEX_COMMIT_RE.fullmatch(rid):
+                        if _git_commit_exists(root, rid) is False:
+                            errors.append(f"{c.id}: resolved_by 中的提交哈希「{rid}」在当前 git 仓库中不存在")
+                    else:
                         errors.append(f"{c.id}: resolved_by 中的「{rid}」既不是现有条目编号，也不是 7–40 位提交哈希")
 
         raw = c.meta.get("depends_on") or []
@@ -3003,7 +3073,7 @@ def _extract_node_constants(node: ast.AST) -> list[str]:
 
 
 def _extract_calls_from_node(node: ast.AST) -> set[tuple[str | None, str]]:
-    """返回 {(obj_name_or_None, func_name), ...}。"""
+    """返回 {(obj_name_or_None, func_or_symbol_name), ...}，覆盖直接调用与轻量高阶回调/分派符号引用。"""
     calls: set[tuple[str | None, str]] = set()
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
@@ -3013,6 +3083,10 @@ def _extract_calls_from_node(node: ast.AST) -> set[tuple[str | None, str]]:
             elif isinstance(fn, ast.Attribute):
                 base = fn.value.id if isinstance(fn.value, ast.Name) else None
                 calls.add((base, fn.attr))
+        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+            calls.add((None, sub.id))
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load) and isinstance(sub.value, ast.Name):
+            calls.add((sub.value.id, sub.attr))
     return calls
 
 
@@ -3046,72 +3120,113 @@ def _resolve_local_module(root: Path, cur_file: Path, module_name: str, level: i
     return None
 
 
-def _parse_python_file(root: Path, rel_path: str) -> dict | None:
-    """解析本仓单个 Python 文件的函数定义、导入映射与顶层调用/常量。"""
-    fp = (root / rel_path).resolve()
-    if not fp.is_file():
-        return None
-    try:
-        tree = ast.parse(fp.read_text(encoding="utf-8", errors="replace"), filename=rel_path)
-    except SyntaxError:
-        return {"parse_error": True, "funcs": {}, "top_calls": set(), "top_consts": [], "imports": {}, "from_imports": {}}
+def _extract_imports_in_nodes(
+    root: Path, fp: Path, nodes: Iterable[ast.AST], *, descend_defs: bool = False,
+) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """提取给定 AST 节点集合中的本仓 import / from-import（优先识别真实子模块文件，再回退符号导入）。"""
+    imports: dict[str, str] = {}
+    from_imports: dict[str, tuple[str, str]] = {}
 
-    funcs: dict[str, dict] = {}
-    imports: dict[str, str] = {}            # alias -> rel_path
-    from_imports: dict[str, tuple[str, str]] = {}  # local_alias -> (rel_path, orig_name)
-    top_calls: set[tuple[str | None, str]] = set()
-    top_consts: list[str] = []
-
-    for node in tree.body:
+    def _visit(node: ast.AST) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 tgt = _resolve_local_module(root, fp, alias.name, 0)
                 if tgt is not None:
                     as_name = alias.asname or alias.name.split(".", 1)[0]
                     imports[as_name] = norm_rel(str(tgt.relative_to(root)))
-        elif isinstance(node, ast.ImportFrom):
+            return
+        if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            tgt = _resolve_local_module(root, fp, mod, node.level or 0)
+            lvl = node.level or 0
+            tgt = _resolve_local_module(root, fp, mod, lvl)
             for alias in node.names:
                 if alias.name == "*":
                     continue
                 as_name = alias.asname or alias.name
-                if tgt is not None:
+                sub_mod = f"{mod}.{alias.name}" if mod else alias.name
+                sub_tgt = _resolve_local_module(root, fp, sub_mod, lvl)
+                if sub_tgt is not None:
+                    imports[as_name] = norm_rel(str(sub_tgt.relative_to(root)))
+                elif tgt is not None:
                     from_imports[as_name] = (norm_rel(str(tgt.relative_to(root))), alias.name)
-                else:
-                    sub_mod = f"{mod}.{alias.name}" if mod else alias.name
-                    sub_tgt = _resolve_local_module(root, fp, sub_mod, node.level or 0)
-                    if sub_tgt is not None:
-                        imports[as_name] = norm_rel(str(sub_tgt.relative_to(root)))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if not descend_defs and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    for n in nodes:
+        _visit(n)
+    return imports, from_imports
+
+
+def _parse_python_source(root: Path, rel_path: str, source_text: str) -> dict:
+    """从源码文本解析单个本仓 Python 文件的函数定义、顶层与函数内局部导入映射、调用/常量及 AST 签名。"""
+    fp = (root / rel_path).resolve()
+    try:
+        tree = ast.parse(source_text, filename=rel_path)
+    except SyntaxError:
+        return {
+            "parse_error": True, "funcs": {}, "top_calls": set(), "top_consts": [],
+            "top_sig": "", "imports": {}, "from_imports": {},
+        }
+
+    imports, from_imports = _extract_imports_in_nodes(root, fp, tree.body, descend_defs=False)
+    funcs: dict[str, dict] = {}
+    top_calls: set[tuple[str | None, str]] = set()
+    top_consts: list[str] = []
+    top_sig_parts: list[str] = []
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            loc_imp, loc_from = _extract_imports_in_nodes(root, fp, node.body, descend_defs=True)
             funcs[node.name] = {
                 "lineno": node.lineno,
                 "calls": _extract_calls_from_node(node),
                 "consts": _extract_node_constants(node),
+                "local_imports": loc_imp,
+                "local_from_imports": loc_from,
+                "ast_sig": ast.dump(node, include_attributes=False),
             }
         elif isinstance(node, ast.ClassDef):
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     qname = f"{node.name}.{sub.name}"
+                    loc_imp, loc_from = _extract_imports_in_nodes(root, fp, sub.body, descend_defs=True)
                     funcs[qname] = {
                         "lineno": sub.lineno,
                         "calls": _extract_calls_from_node(sub),
                         "consts": _extract_node_constants(sub),
+                        "local_imports": loc_imp,
+                        "local_from_imports": loc_from,
+                        "ast_sig": ast.dump(sub, include_attributes=False),
                     }
         else:
             top_calls.update(_extract_calls_from_node(node))
             for c in _extract_node_constants(node):
                 if c not in top_consts:
                     top_consts.append(c)
+            top_sig_parts.append(ast.dump(node, include_attributes=False))
 
     return {
         "parse_error": False,
         "funcs": funcs,
         "top_calls": top_calls,
         "top_consts": top_consts,
+        "top_sig": "\n".join(top_sig_parts),
         "imports": imports,
         "from_imports": from_imports,
     }
+
+
+def _parse_python_file(root: Path, rel_path: str) -> dict | None:
+    """解析本仓单个 Python 文件。"""
+    fp = (root / rel_path).resolve()
+    if not fp.is_file():
+        return None
+    return _parse_python_source(root, rel_path, fp.read_text(encoding="utf-8", errors="replace"))
 
 
 def _trace_stage_code(
@@ -3122,16 +3237,17 @@ def _trace_stage_code(
     all_funcs: bool = False,
     file_cache: dict[str, dict | None] | None = None,
 ) -> tuple[list[dict], list[str]]:
-    """自动从 stage 入口脚本沿本仓 import/调用图抽离实际参与计算的本仓函数与非平凡常量。"""
+    """自动从 stage 入口脚本沿本仓 import（含函数体内延迟导入）/调用图抽离实际参与计算的本仓函数与非平凡常量。"""
     cache = file_cache if file_cache is not None else {}
     entries = _extract_cmd_entries(root, sinfo.cmd)
     has_py_entry = any(e.endswith(".py") for e in entries)
     # 补充 deps 中显式列出的独立脚本：若 cmd 已含 .py 入口，不把纯依赖库 .py 当独立入口（靠 import 调用图精准追踪）；
-    # 非 Python 脚本（如 matlab -batch 调用的 .m）或 cmd 未显式写 .py 时才从 deps 兜底补充。
+    # 非 Python 脚本/源码（如 .m / .sh / .jl / .cpp / .hpp）或 cmd 未显式写 .py 时才从 deps 兜底补充。
+    non_py_exts = (".m", ".sh", ".jl", ".R", ".r", ".cpp", ".hpp", ".c", ".h", ".cu")
     for dep in sinfo.deps:
         if dep in entries or not (root / dep).is_file():
             continue
-        if dep.endswith((".m", ".sh", ".jl")) or (dep.endswith(".py") and not has_py_entry):
+        if dep.endswith(non_py_exts) or (dep.endswith(".py") and not has_py_entry):
             entries.append(dep)
 
     def _get_py(rel: str) -> dict | None:
@@ -3140,7 +3256,7 @@ def _trace_stage_code(
         return cache[rel]
 
     def _ignored_path(rel: str) -> bool:
-        return not all_funcs and any(path_overlaps(rel, ip) for ip in cfg.trace_ignore_paths)
+        return not all_funcs and any(_matches_ignore_path(rel, ip) for ip in cfg.trace_ignore_paths)
 
     def _ignored_func(fn: str) -> bool:
         short = fn.split(".")[-1]
@@ -3150,16 +3266,16 @@ def _trace_stage_code(
     seen_items: set[tuple[str, str]] = set()
     notes: list[str] = []
 
-    def _add_item(rel: str, func: str, lineno: int, consts: list[str], kind: str = "py") -> None:
+    def _add_item(rel: str, func: str, lineno: int, consts: list[str], kind: str = "py", ast_sig: str = "") -> None:
         if _ignored_path(rel):
             return
-        if func and func != "<module>" and _ignored_func(func) and not consts:
+        if func and func != "<module>" and _ignored_func(func):
             return
         key = (rel, func)
         if key in seen_items:
             return
         seen_items.add(key)
-        items.append({"file": rel, "func": func, "lineno": lineno, "consts": consts, "kind": kind})
+        items.append({"file": rel, "func": func, "lineno": lineno, "consts": consts, "kind": kind, "ast_sig": ast_sig})
 
     # BFS 追踪 (rel_file, func_name_or_None)
     visited_nodes: set[tuple[str, str | None]] = set()
@@ -3185,7 +3301,7 @@ def _trace_stage_code(
             notes.append(f"{ent} 为非 Python 脚本，按文件/顶层函数级列出")
         else:
             _add_item(ent, "<script>", 1, [], kind="non-py")
-            notes.append(f"{ent} 为非 Python 脚本，按文件级列出")
+            notes.append(f"{ent} 为非 Python 文件，按文件级列出")
 
     while queue:
         rel, fn, depth = queue.popleft()
@@ -3201,47 +3317,53 @@ def _trace_stage_code(
 
         if fn is None:
             calls = parsed["top_calls"]
+            cur_imports = parsed["imports"]
+            cur_from_imports = parsed["from_imports"]
             # 若入口脚本顶层无函数调用但定义了函数，兜底列出其顶层函数；若全为顶层脚本逻辑则记 <module>
             if not parsed["funcs"]:
-                _add_item(rel, "<module>", 1, parsed["top_consts"])
+                _add_item(rel, "<module>", 1, parsed["top_consts"], ast_sig=parsed["top_sig"])
             else:
                 if parsed["top_consts"]:
-                    _add_item(rel, "<module>", 1, parsed["top_consts"])
+                    _add_item(rel, "<module>", 1, parsed["top_consts"], ast_sig=parsed["top_sig"])
                 if not calls:
                     for fname, fmeta in parsed["funcs"].items():
-                        _add_item(rel, fname, fmeta["lineno"], fmeta["consts"])
+                        _add_item(rel, fname, fmeta["lineno"], fmeta["consts"], ast_sig=fmeta["ast_sig"])
         else:
             fmeta = parsed["funcs"].get(fn)
             if fmeta is None:
                 continue
-            _add_item(rel, fn, fmeta["lineno"], fmeta["consts"])
+            _add_item(rel, fn, fmeta["lineno"], fmeta["consts"], ast_sig=fmeta["ast_sig"])
             calls = fmeta["calls"]
+            cur_imports = {**parsed["imports"], **fmeta.get("local_imports", {})}
+            cur_from_imports = {**parsed["from_imports"], **fmeta.get("local_from_imports", {})}
 
         for obj_name, call_name in sorted(calls, key=lambda x: (x[0] or "", x[1])):
             if obj_name is None:
                 if call_name in parsed["funcs"]:
                     queue.append((rel, call_name, depth + 1))
-                elif call_name in parsed["from_imports"]:
-                    tgt_file, orig = parsed["from_imports"][call_name]
+                elif call_name in cur_from_imports:
+                    tgt_file, orig = cur_from_imports[call_name]
                     tgt_p = _get_py(tgt_file)
                     if tgt_p and orig in tgt_p["funcs"]:
                         queue.append((tgt_file, orig, depth + 1))
                     elif tgt_p:
-                        # 可能是类名实例化：拉入其 __init__ 或全部方法
                         matched_cls = [k for k in tgt_p["funcs"] if k.startswith(f"{orig}.")]
                         for mk in matched_cls:
                             queue.append((tgt_file, mk, depth + 1))
                 else:
-                    # 本文件内类名实例化
                     matched_cls = [k for k in parsed["funcs"] if k.startswith(f"{call_name}.")]
                     for mk in matched_cls:
                         queue.append((rel, mk, depth + 1))
             else:
-                if obj_name in parsed["imports"]:
-                    tgt_file = parsed["imports"][obj_name]
+                if obj_name in cur_imports:
+                    tgt_file = cur_imports[obj_name]
                     tgt_p = _get_py(tgt_file)
                     if tgt_p and call_name in tgt_p["funcs"]:
                         queue.append((tgt_file, call_name, depth + 1))
+                    elif tgt_p:
+                        matched_cls = [k for k in tgt_p["funcs"] if k.startswith(f"{call_name}.")]
+                        for mk in matched_cls:
+                            queue.append((tgt_file, mk, depth + 1))
                 elif obj_name == "self" and fn and "." in fn:
                     cls_name = fn.split(".", 1)[0]
                     cand = f"{cls_name}.{call_name}"
@@ -3285,6 +3407,45 @@ def _check_ref_exists(root: Path, ref: str, file_cache: dict[str, dict | None]) 
     return True
 
 
+def _format_consts(consts: list[str]) -> str:
+    if len(consts) <= TRACE_CONST_DISPLAY_CAP:
+        return ", ".join(consts)
+    return f"{', '.join(consts[:TRACE_CONST_DISPLAY_CAP])}…（共 {len(consts)} 个）"
+
+
+def _classify_func_coverage(
+    rel: str, fn: str, active_ds: list[Claim],
+) -> tuple[str, list[Claim], list[Claim]]:
+    """返回 (cov_kind: 'exact'|'file'|'none', exact_ds, file_ds)。"""
+    is_real_func = fn not in ("<module>", "<script>", "<parse_error>")
+    exact_ds: list[Claim] = []
+    file_ds: list[Claim] = []
+    for d in active_ds:
+        has_exact = False
+        has_file = False
+        for rf in d.refs:
+            if "::" in rf:
+                rf_path, rf_sym = rf.split("::", 1)
+                if norm_rel(rf_path) == rel and rf_sym == fn:
+                    has_exact = True
+            else:
+                if norm_rel(rf) == rel:
+                    has_file = True
+        if is_real_func:
+            if has_exact:
+                exact_ds.append(d)
+            elif has_file:
+                file_ds.append(d)
+        else:
+            if has_exact or has_file:
+                exact_ds.append(d)
+    if exact_ds:
+        return "exact", exact_ds, file_ds
+    if file_ds:
+        return "file", exact_ds, file_ds
+    return "none", exact_ds, file_ds
+
+
 def trace(
     root: Path,
     claims: dict[str, Claim],
@@ -3295,10 +3456,11 @@ def trace(
     graph: DvcGraph,
     br: Bridge,
     all_funcs: bool = False,
+    summary_only: bool = False,
+    diff_ref: str | None = None,
 ) -> list[str]:
-    """纵向审查全景抽离：从目标结论反查流程(Stage↔Data)、本仓函数与常量(AST)、参数证据与风险质疑。"""
+    """纵向审查全景抽离：从目标结论反查流程(Stage↔Data)、本仓函数与常量(AST)、参数证据、热点排序与增量 diff。"""
     closure_ids = local_dep_closure(claims, seed_ids)
-    # 收集所有关联 D-（含闭包内及全局显式覆盖相关 stage/refs 的活跃 D-）
     seed_ev_stages: set[str] = set()
     for cid in closure_ids:
         c = claims[cid]
@@ -3308,12 +3470,99 @@ def trace(
     stage_closure = graph.closure(seed_ev_stages)
     topo_stages = [s for s in graph.topo_order(stage_closure) if s in graph.named_stages]
 
-    # 收集可匹配 stage/refs 的活跃 D-
     active_ds = [c for c in sorted(claims.values(), key=lambda x: x.id) if c.kind == "D" and c.active]
     closure_ds = [c for c in active_ds if c.id in closure_ids]
 
+    # 预采集全部 stage、函数、覆盖状态与风险，以便在顶部输出概览与热点 Top-10
+    file_cache: dict[str, dict | None] = {}
+    stage_records: list[dict] = []
+    stage_code_map: dict[str, list[dict]] = {}
+    all_notes: list[str] = []
+    entry_scripts_by_stage: list[tuple[str, list[str]]] = []
+
+    for st in topo_stages:
+        sinfo = graph.named_stages[st]
+        entries = _extract_cmd_entries(root, sinfo.cmd)
+        entry_scripts_by_stage.append((st, entries))
+        matched_ds: list[Claim] = []
+        for d in active_ds:
+            if (
+                st in d.declared_stages
+                or st in d.stages()
+                or any(
+                    path_overlaps(rf.split("::", 1)[0], dep)
+                    for rf in d.refs
+                    for dep in (list(sinfo.deps) + entries)
+                )
+            ):
+                matched_ds.append(d)
+        code_items, notes = _trace_stage_code(root, sinfo, cfg, all_funcs=all_funcs, file_cache=file_cache)
+        stage_code_map[st] = code_items
+        all_notes.extend(notes)
+        stage_records.append({
+            "stage": st, "sinfo": sinfo, "entries": entries, "matched_ds": matched_ds,
+        })
+
+    agg_funcs: dict[tuple[str, str], dict] = {}
+    for st in topo_stages:
+        for item in stage_code_map.get(st, []):
+            key = (item["file"], item["func"])
+            if key not in agg_funcs:
+                agg_funcs[key] = {**item, "stages": [st]}
+            elif st not in agg_funcs[key]["stages"]:
+                agg_funcs[key]["stages"].append(st)
+
+    exact_cov_cnt = 0
+    file_cov_cnt = 0
+    uncovered_fn_cnt = 0
+    for (rel, fn), info in agg_funcs.items():
+        ck, ex_ds, fl_ds = _classify_func_coverage(rel, fn, active_ds)
+        info["cov_kind"] = ck
+        info["exact_ds"] = ex_ds
+        info["file_ds"] = fl_ds
+        if ck == "exact":
+            exact_cov_cnt += 1
+        elif ck == "file":
+            file_cov_cnt += 1
+        else:
+            uncovered_fn_cnt += 1
+
+    # 核查闭包内 D- 是否有已失效的 refs
+    stale_refs: list[str] = []
+    for d in closure_ds:
+        for rf in d.refs:
+            if not _check_ref_exists(root, rf, file_cache):
+                stale_refs.append(f"{d.id} 的 refs 失效：`{rf}` 不存在")
+
+    # 汇总风险与质疑
+    risk_lines: list[str] = []
+    for cid in sorted(closure_ids):
+        c = claims[cid]
+        if c.kind == "Q" and c.active and c.computed:
+            if c.computed[0] == "open":
+                risk_lines.append(f"- ⛔ 未决质疑 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
+            elif c.computed[0] == "residual_risk":
+                risk_lines.append(f"- ⚠ 残余风险 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
+    for d in closure_ds:
+        if d.basis == "assumed":
+            sc = str(d.meta.get("scope") or "").strip()
+            risk_lines.append(f"- ⚠ 暂定假设 {d.id}：{d.statement}" + (f" [边界: {sc}]" if sc else ""))
+    for sr in stale_refs:
+        risk_lines.append(f"- ⚠ {sr}")
+    if cfg.excluded_paths:
+        for st in topo_stages:
+            sinfo = graph.named_stages[st]
+            for pth in list(sinfo.deps) + list(sinfo.outs) + _cmd_excluded_hits(sinfo.cmd, cfg.excluded_paths):
+                if _matches_excluded(pth, cfg.excluded_paths):
+                    risk_lines.append(f"- ❌ 探索路径违例：stage `{st}` 引用了 `{pth}`")
+                    break
+
+    cov_stages = sum(1 for r in stage_records if r["matched_ds"])
+    uncov_stages = [r["stage"] for r in stage_records if not r["matched_ds"]]
+
     header_targets = "、".join(seed_ids)
-    out = [f"# 纵向复审全景底稿（{header_targets}）", ""]
+    mode_tag = f" [增量 diff: {diff_ref}]" if diff_ref else (" [摘要]" if summary_only else "")
+    out = [f"# 纵向复审全景底稿（{header_targets}）{mode_tag}", ""]
     if cfg.project_scope or cfg.out_of_scope:
         if cfg.project_scope:
             out.append(f"- 核心范围：{cfg.project_scope}")
@@ -3321,7 +3570,7 @@ def trace(
             out.append(f"- 明确不做：{'；'.join(cfg.out_of_scope)}")
         out.append("")
 
-    # 汇总目标结论状态
+    # 0. 目标结论状态
     out += ["## 0. 目标结论状态", ""]
     for sid in seed_ids:
         c = claims[sid]
@@ -3329,33 +3578,132 @@ def trace(
         anc = "、".join(anchors(c, tags)) or "未进论文"
         out.append(f"- {sid}（{c.label}{why}）[{anc}]：{c.statement}")
 
+    # 概览与复审热点（Top-10 常量最密集函数）
+    out += ["", "## 概览与复审热点", ""]
+    out.append(
+        f"- 覆盖汇总：阶段 {cov_stages}/{len(topo_stages)}（未覆盖 {len(uncov_stages)}）；"
+        f"函数精覆盖 {exact_cov_cnt} / 文件级通配 {file_cov_cnt} / 未覆盖 {uncovered_fn_cnt} / 共 {len(agg_funcs)} 项；"
+        f"风险与质疑 {len(risk_lines)} 项"
+    )
+    if uncov_stages:
+        out.append(f"- 未覆盖阶段（{len(uncov_stages)}）：{', '.join(uncov_stages[:15])}{'…' if len(uncov_stages) > 15 else ''}")
+    hotspots = sorted(
+        ((rel, fn, info) for (rel, fn), info in agg_funcs.items() if info["consts"]),
+        key=lambda x: (-len(x[2]["consts"]), x[0], x[1]),
+    )[:10]
+    if hotspots:
+        out.append("- 常量最密集函数 Top-10（按非平凡常量数降序，优先人工复核防拍脑袋）：")
+        badge_map = {"exact": "✓", "file": "~", "none": "⚠"}
+        for rel, fn, info in hotspots:
+            sym_key = f"{rel}::{fn}" if fn not in ("<module>", "<script>", "<parse_error>") else rel
+            b = badge_map[info["cov_kind"]]
+            out.append(
+                f"  - [{b}] `{sym_key}` (L{info['lineno']}, {len(info['consts'])} 个常量, "
+                f"stage: {','.join(info['stages'])}): [{_format_consts(info['consts'])}]"
+            )
+
+    # 增量 diff 模式：仅展示相对 diff_ref 新增/改动的函数与新增非平凡常量
+    if diff_ref is not None:
+        changed_files = set(norm_rel(p) for p in git_files(root, "diff", "--name-only", "-z", diff_ref))
+        changed_files.update(norm_rel(p) for p in git_files(root, "ls-files", "--others", "--exclude-standard", "-z"))
+        old_py_cache: dict[str, dict | None] = {}
+        old_raw_cache: dict[str, bytes | None] = {}
+
+        def _get_old_bytes(rel: str) -> bytes | None:
+            if rel not in old_raw_cache:
+                try:
+                    old_raw_cache[rel] = git_bytes(root, "show", f"{diff_ref}:{rel}")
+                except RuntimeError:
+                    old_raw_cache[rel] = None
+            return old_raw_cache[rel]
+
+        def _get_old_py(rel: str) -> dict | None:
+            if rel not in old_py_cache:
+                raw = _get_old_bytes(rel)
+                old_py_cache[rel] = (
+                    _parse_python_source(root, rel, raw.decode("utf-8", errors="replace"))
+                    if raw is not None else None
+                )
+            return old_py_cache[rel]
+
+        touched_stages: list[str] = []
+        for rec in stage_records:
+            sinfo = rec["sinfo"]
+            stage_files = list(sinfo.deps) + list(rec["entries"]) + list(sinfo.params.keys())
+            if any(any(path_overlaps(cf, sf) for sf in stage_files) for cf in changed_files):
+                touched_stages.append(rec["stage"])
+
+        diff_items: list[str] = []
+        badge_map = {"exact": "✓", "file": "~", "none": "⚠"}
+        for (rel, fn), info in sorted(agg_funcs.items()):
+            sym_key = f"{rel}::{fn}" if fn not in ("<module>", "<script>", "<parse_error>") else rel
+            b = badge_map[info["cov_kind"]]
+            st_txt = f"(stage: {','.join(info['stages'])})"
+            if info["kind"] == "py":
+                old_p = _get_old_py(rel)
+                if old_p is None:
+                    c_part = f"  新增常量: [{_format_consts(info['consts'])}]" if info["consts"] else ""
+                    diff_items.append(f"- [新增][{b}] `{sym_key}` (L{info['lineno']}) {st_txt}{c_part}")
+                    continue
+                if fn == "<module>":
+                    old_sig = old_p.get("top_sig", "")
+                    old_consts = old_p.get("top_consts", [])
+                    existed = bool(old_sig or old_consts)
+                else:
+                    old_f = old_p.get("funcs", {}).get(fn)
+                    existed = old_f is not None
+                    old_sig = old_f["ast_sig"] if old_f else ""
+                    old_consts = old_f["consts"] if old_f else []
+                if not existed:
+                    c_part = f"  新增常量: [{_format_consts(info['consts'])}]" if info["consts"] else ""
+                    diff_items.append(f"- [新增][{b}] `{sym_key}` (L{info['lineno']}) {st_txt}{c_part}")
+                elif info.get("ast_sig") != old_sig:
+                    old_set = set(old_consts)
+                    cur_set = set(info["consts"])
+                    added_c = [x for x in info["consts"] if x not in old_set]
+                    removed_c = [x for x in old_consts if x not in cur_set]
+                    parts: list[str] = []
+                    if added_c:
+                        parts.append(f"新增常量: [{_format_consts(added_c)}]")
+                    if removed_c:
+                        parts.append(f"删去常量: [{_format_consts(removed_c)}]")
+                    c_part = ("  " + "；".join(parts)) if parts else ""
+                    diff_items.append(f"- [改动][{b}] `{sym_key}` (L{info['lineno']}) {st_txt}{c_part}")
+            else:
+                old_raw = _get_old_bytes(rel)
+                try:
+                    cur_raw = (root / rel).read_bytes()
+                except OSError:
+                    cur_raw = b""
+                if old_raw is None:
+                    diff_items.append(f"- [新增][{b}] `{sym_key}` (L{info['lineno']}) {st_txt}")
+                elif old_raw != cur_raw:
+                    diff_items.append(f"- [改动][{b}] `{sym_key}` (L{info['lineno']}) {st_txt}")
+
+        out += ["", f"## 增量复审（相对 `{diff_ref}`）", ""]
+        out.append(
+            f"- 涉及改动阶段（{len(touched_stages)}/{len(topo_stages)}）："
+            + (", ".join(touched_stages) if touched_stages else "无")
+        )
+        out.append(f"- 新增或改动函数（{len(diff_items)}/{len(agg_funcs)}）：")
+        if diff_items:
+            out.extend(diff_items)
+        else:
+            out.append(f"  - （相对 `{diff_ref}` 无新增或改动函数）")
+        out += ["", "## 4. 风险、假设与未决质疑", ""] + (risk_lines or ["- 无"])
+        return out
+
+    if summary_only:
+        out += ["", "## 4. 风险、假设与未决质疑", ""] + (risk_lines or ["- 无"])
+        return out
+
     # 1. 流程与数据流（Stage ↔ Data）
     out += ["", "## 1. 流程与数据流（Stage ↔ Data）", ""]
-    file_cache: dict[str, dict | None] = {}
-    stage_code_map: dict[str, list[dict]] = {}
-    all_notes: list[str] = []
-    entry_scripts_by_stage: list[tuple[str, list[str]]] = []
-
-    if not topo_stages:
+    if not stage_records:
         out.append("（未关联 dvc.yaml 中的命名实验 stage）")
     else:
-        for st in topo_stages:
-            sinfo = graph.named_stages[st]
-            entries = _extract_cmd_entries(root, sinfo.cmd)
-            entry_scripts_by_stage.append((st, entries))
-            # 找出覆盖该 stage 的 D-
-            matched_ds: list[Claim] = []
-            for d in active_ds:
-                if (
-                    st in d.declared_stages
-                    or st in d.stages()
-                    or any(
-                        path_overlaps(rf.split("::", 1)[0], dep)
-                        for rf in d.refs
-                        for dep in (list(sinfo.deps) + entries)
-                    )
-                ):
-                    matched_ds.append(d)
+        for rec in stage_records:
+            st, sinfo, entries, matched_ds = rec["stage"], rec["sinfo"], rec["entries"], rec["matched_ds"]
             ins = ", ".join(sinfo.deps[:4]) + ("…" if len(sinfo.deps) > 4 else "")
             outs_s = ", ".join(sinfo.outs[:3]) + ("…" if len(sinfo.outs) > 3 else "")
             if matched_ds:
@@ -3366,58 +3714,34 @@ def trace(
             out.append(f"  - 流程依据：{d_txt}")
             if entries:
                 out.append(f"  - 入口脚本：{', '.join(entries)}")
-            code_items, notes = _trace_stage_code(root, sinfo, cfg, all_funcs=all_funcs, file_cache=file_cache)
-            stage_code_map[st] = code_items
-            all_notes.extend(notes)
-        # 跨代脚本一览（方便一眼发现混用两代模型入口）
         uniq_entries = sorted({e for _, es in entry_scripts_by_stage for e in es})
         if len(uniq_entries) > 1:
             out.append(f"- 涉及入口脚本汇总（共 {len(uniq_entries)} 个，核对是否同一代模型）：{', '.join(uniq_entries)}")
 
     # 2. 本仓函数与非平凡常量（AST 自动反抽）
     out += ["", "## 2. 本仓函数与非平凡常量（AST 自动反抽）", ""]
-    agg_funcs: dict[tuple[str, str], dict] = {}
-    for st in topo_stages:
-        for item in stage_code_map.get(st, []):
-            key = (item["file"], item["func"])
-            if key not in agg_funcs:
-                agg_funcs[key] = {**item, "stages": [st]}
-            elif st not in agg_funcs[key]["stages"]:
-                agg_funcs[key]["stages"].append(st)
-
     if not agg_funcs:
         out.append("（未从 dvc.yaml 入口抽离到本仓函数）")
     else:
-        uncovered_cnt = 0
         for (rel, fn), info in sorted(agg_funcs.items()):
             sym_key = f"{rel}::{fn}" if fn not in ("<module>", "<script>", "<parse_error>") else rel
-            matched_ds = [
-                d for d in active_ds
-                if any(
-                    norm_rel(rf.split("::", 1)[0]) == rel
-                    and ("::" not in rf or rf.split("::", 1)[1] == fn)
-                    for rf in d.refs
-                )
-            ]
-            const_txt = f"  常量: [{', '.join(info['consts'][:8])}{'…' if len(info['consts']) > 8 else ''}]" if info["consts"] else ""
+            const_txt = f"  常量: [{_format_consts(info['consts'])}]" if info["consts"] else ""
             st_txt = f" (stage: {','.join(info['stages'])})"
-            if matched_ds:
-                cov_txt = "✓ " + "、".join(f"{d.id}[{d.basis}]" for d in matched_ds)
+            if info["cov_kind"] == "exact":
+                tag = "函数级" if fn not in ("<module>", "<script>", "<parse_error>") else "文件级"
+                cov_txt = "✓ " + "、".join(f"{d.id}[{d.basis}]" for d in info["exact_ds"]) + f"（{tag}）"
+            elif info["cov_kind"] == "file":
+                cov_txt = "~ " + "、".join(f"{d.id}[{d.basis}]" for d in info["file_ds"]) + "（文件级通配）"
             else:
-                uncovered_cnt += 1
                 cov_txt = "⚠ 函数无 D- 覆盖（待复审）"
             out.append(f"- `{sym_key}` (L{info['lineno']}){st_txt}{const_txt}")
             out.append(f"  - 函数依据：{cov_txt}")
-        out.append(f"- 函数覆盖统计：已覆盖 {len(agg_funcs) - uncovered_cnt} / 共 {len(agg_funcs)} 项")
+        out.append(
+            f"- 函数覆盖统计：函数级精覆盖 {exact_cov_cnt} / 文件级通配 {file_cov_cnt} / "
+            f"未覆盖 {uncovered_fn_cnt} / 共 {len(agg_funcs)} 项"
+        )
     for note in sorted(set(all_notes)):
         out.append(f"- 注：{note}")
-
-    # 核查闭包内 D- 是否有已失效的 refs
-    stale_refs: list[str] = []
-    for d in closure_ds:
-        for rf in d.refs:
-            if not _check_ref_exists(root, rf, file_cache):
-                stale_refs.append(f"{d.id} 的 refs 失效：`{rf}` 不存在")
 
     # 3. 参数与指标证据
     out += ["", "## 3. 参数与指标证据", ""]
@@ -3451,30 +3775,7 @@ def trace(
     out.extend(ev_lines or ["- 指标：（无）"])
 
     # 4. 风险、假设与未决质疑
-    out += ["", "## 4. 风险、假设与未决质疑", ""]
-    risk_lines: list[str] = []
-    for cid in sorted(closure_ids):
-        c = claims[cid]
-        if c.kind == "Q" and c.active and c.computed:
-            if c.computed[0] == "open":
-                risk_lines.append(f"- ⛔ 未决质疑 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
-            elif c.computed[0] == "residual_risk":
-                risk_lines.append(f"- ⚠ 残余风险 {c.id}（目标 {'、'.join(c.targets)}）：{c.statement}")
-    for d in closure_ds:
-        if d.basis == "assumed":
-            sc = str(d.meta.get("scope") or "").strip()
-            risk_lines.append(f"- ⚠ 暂定假设 {d.id}：{d.statement}" + (f" [边界: {sc}]" if sc else ""))
-    for sr in stale_refs:
-        risk_lines.append(f"- ⚠ {sr}")
-    # 排除路径检查
-    if cfg.excluded_paths:
-        for st in topo_stages:
-            sinfo = graph.named_stages[st]
-            for pth in list(sinfo.deps) + list(sinfo.outs) + _cmd_excluded_hits(sinfo.cmd, cfg.excluded_paths):
-                if _matches_excluded(pth, cfg.excluded_paths):
-                    risk_lines.append(f"- ❌ 探索路径违例：stage `{st}` 引用了 `{pth}`")
-                    break
-    out.extend(risk_lines or ["- 无"])
+    out += ["", "## 4. 风险、假设与未决质疑", ""] + (risk_lines or ["- 无"])
     return out
 
 
@@ -4174,9 +4475,22 @@ def cmd_resolve(
     q = claims[qid]
     merged_rb = list(dict.fromkeys((q.resolved_by or []) + [x.strip() for x in (resolved_by or []) if x.strip()]))
     merged_ev = list(q.meta.get("evidence") or []) + ev_items
-    if new_status == "resolved" and not merged_rb and not merged_ev:
-        print(f"{qid}: 标为 resolved 必须提供 --resolved-by 或 --evidence", file=sys.stderr)
-        return 1
+    if new_status == "resolved":
+        if not merged_rb and not merged_ev:
+            print(f"{qid}: 标为 resolved 必须提供 --resolved-by 或 --evidence（二者满足其一即可）", file=sys.stderr)
+            return 1
+        q_affected = local_down(claims, qid)
+        for rid in merged_rb:
+            if rid == qid or rid in q_affected:
+                print(
+                    f"{qid}: --resolved-by 不能指向被质疑目标或其下游 {rid}（会造成自指死锁；"
+                    "原地修复请直接传 --evidence 或真实修复提交哈希）",
+                    file=sys.stderr,
+                )
+                return 1
+            if rid not in claims and HEX_COMMIT_RE.fullmatch(rid) and _git_commit_exists(root, rid) is False:
+                print(f"{qid}: 提交哈希「{rid}」在当前 git 仓库中不存在", file=sys.stderr)
+                return 1
 
     text = q.path.read_text(encoding="utf-8")
     parts = split_frontmatter(text)
@@ -5113,9 +5427,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("check", parents=[sub_common], help="检查格式、引用、指标键、依赖环、质疑闭合与论文禁 work/ 门禁")
     p.add_argument("--strict", action="store_true", help="严格模式：存在警告、过期、未决质疑、受质疑或待验证时返回退出码 1")
 
-    p = sub.add_parser("trace", parents=[sub_common], help="纵向复审全景抽离：从 dvc.yaml + Python AST 自动反抽数据流、函数、常量与依据缺口")
+    p = sub.add_parser("trace", parents=[sub_common], help="纵向复审全景抽离：从 dvc.yaml + Python AST 自动反抽数据流、函数、常量、热点与增量 diff")
     p.add_argument("ids", nargs="*", help="目标结论/决策编号；省略时默认覆盖全部活跃 C-（或加 --paper 仅查进论文结论）")
     p.add_argument("--paper", action="store_true", help="仅抽离论文中引用的活跃结论（%%C- 或 paper: 字段）")
+    p.add_argument("--summary", action="store_true", help="仅输出目标状态、覆盖汇总、常量最密集 Top-10 热点与风险质疑")
+    p.add_argument("--diff", metavar="REF", default=None, help="增量复审：仅列出相对 git 提交/标签 REF 新增或改动的函数与新增常量")
     p.add_argument("--no-stale", action="store_true", help="不查过期，快")
     p.add_argument("--fast", action="store_true", help="快速过期检查")
     p.add_argument("--all-funcs", action="store_true", help="不折叠 trace_ignore_funcs/paths 中的杂役函数")
@@ -5313,12 +5629,23 @@ def _run_main(argv: list[str] | None = None) -> int:
             if not seed_ids:
                 print("没有活跃的 C- 结论可供纵向抽离。")
                 return 0
+        if a.diff:
+            exists = _git_commit_exists(root, a.diff)
+            if exists is None:
+                print("--diff 需要在 git 仓库内使用", file=sys.stderr)
+                return 1
+            if not exists:
+                print(f"--diff 指定的 git 提交/标签不存在：{a.diff}", file=sys.stderr)
+                return 1
         closure = local_dep_closure(claims, seed_ids)
         st_obj = br.status(closure)
         for cid in sorted(closure):
             st_obj.get(cid)
         graph = DvcGraph(root)
-        rows = trace(root, claims, tags, seed_ids, cfg=cfg, graph=graph, br=br, all_funcs=a.all_funcs)
+        rows = trace(
+            root, claims, tags, seed_ids, cfg=cfg, graph=graph, br=br,
+            all_funcs=a.all_funcs, summary_only=a.summary, diff_ref=a.diff,
+        )
         print("\n".join(rows))
         return 0
 
