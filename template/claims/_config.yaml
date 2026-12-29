@@ -18,10 +18,19 @@ excluded_paths:
 # claims.py trace 纵向抽离时严格折叠的杂役函数名与路径（加 --all-funcs 可展开）
 # 说明：默认仅折叠参数解析胶水，不默认隐藏 main（以防脚本主流程硬编码常数）；
 # trace_ignore_paths 支持路径前缀或 glob 通配符（如 "**/make_*figs*.py"）。
+# 提示：即使折叠绘图脚本，复审/出稿前仍应运行 `claims.py trace --check-figs` 审计绘图脚本防硬编码数组与写指标。
 trace_ignore_funcs:
   - parse_args
   - _build_parser
 trace_ignore_paths: []
+
+# 可选：事前研究契约（仅开放式主实验按需登记，防缺算例/缺基线/分母缩水；定型子任务留空零开销）
+# expected_matrix:
+#   - name: main_table
+#     file: results/main/metrics.json
+#     required_keys: ["c39.proposed", "c39.strong_baseline"]
+#     min_counts: {"c39.n_samples": 100}
+expected_matrix: []
 
 # 非 DVC 作业 runinfo 与 accept --strict-repo 核对的源文件范围
 source_paths:

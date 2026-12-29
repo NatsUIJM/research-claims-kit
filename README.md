@@ -142,9 +142,10 @@ uv run -p 3.13 tools/claims.py check
 
 | 命令 | 作用 |
 |---|---|
-| `check [--strict]` | 核查 `D-/C-/Q-` 格式、`D-.basis` 合规性、`Q-` 闭合要件、指标键可解析性、依赖环、`.dvcignore` 与**进论文结论禁 `work/` 门禁**；`--strict` 对警告、过期、未决质疑、受质疑或待验证均返回 `1` |
-| `trace [编号...] [--paper] [--summary] [--diff REF] [--no-stale] [--fast] [--all-funcs]` | **纵向复审全景抽离**：从 `dvc.yaml` + Python AST（含函数内延迟 `import`）自动反抽数据流、实际调用的本仓函数与非平凡常量，区分函数级/文件级覆盖、输出热点 Top-10，并支持 `--summary` 摘要与 `--diff REF` 增量复审 |
-| `impact <编号> [--verbose] [--max-depth N]` | 沿 `depends_on`（或从 `Q-` 的 `targets`）反向列出全部下游受影响条目（含跨仓）与共实验结论 |
+| `check [--strict]` | 核查 `D-/C-/Q-` 格式、`D-.basis` 合规性、`Q-` 闭合要件、指标键可解析性、依赖环、`.dvcignore`、可选 `expected_matrix` 事前研究契约与**进论文结论禁 `work/` 门禁**；`--strict` 对警告、过期、未决质疑、受质疑或待验证均返回 `1` |
+| `trace [编号...] [--paper] [--summary] [--diff REF] [--check-figs] [--no-stale] [--fast] [--all-funcs]` | **纵向复审全景抽离**：从 `dvc.yaml` + Python AST（含函数内延迟 `import`）自动反抽数据流、实际调用的本仓函数与非平凡常量，区分函数级/文件级覆盖、输出热点 Top-10，支持 `--summary`、`--diff REF` 增量复审与 `--check-figs` 绘图脚本硬编码/写指标静态审计 |
+| `verify-doc <文档...> [--fail-on-stale-rev] [--json]` | **确定性数值-文档反漂移校验**：支持 `.md`/`.tex`/`.txt`/`.pptx`，对候选数值做 ±15 词上下文重叠与 10 组邻近诱饵校准匹配，拦截与最新台账矛盾及已撤回/替代旧数残留（未匹配仅入分诊队列，不直接判造假） |
+| `impact <编号> [--verbose] [--max-depth N]` | 沿 `depends_on`（或从 `Q-` 的 `targets`）反向列出全部下游受影响条目（含跨仓）、共实验结论与同前提/跨仓证伪回扫提示 |
 | `stale [--fast] [--verbose]` | 进程内批量检查 DVC 状态与指标快照漂移（含跨仓）；锁冲突重试 3 次后返回 `2` |
 | `index [--no-stale] [--fast]` | 原子生成短页 `RESEARCH.md`（范围边界 + 待处理 + 假设与残余风险暴露 + 概况）与全表 `RESEARCH_ALL.md` |
 | `show <编号> [--no-stale] [--fast]` | 按需查目标条目的状态、依据、质疑、染色来源、依赖、证据、下游与论文位置 |

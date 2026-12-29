@@ -7,7 +7,8 @@
 
 在研究仓库根目录运行（脚本头部已声明 PEP 723 依赖）：
   uv run -p 3.13 tools/claims.py check [--strict]
-  uv run -p 3.13 tools/claims.py trace [ids...] [--paper] [--summary] [--diff REF] [--no-stale] [--fast] [--all-funcs]
+  uv run -p 3.13 tools/claims.py trace [ids...] [--paper] [--summary] [--diff REF] [--check-figs] [--no-stale] [--fast] [--all-funcs]
+  uv run -p 3.13 tools/claims.py verify-doc <doc...> [--fail-on-stale-rev] [--json]
   uv run -p 3.13 tools/claims.py impact C-009 [--verbose] [--max-depth N]
   uv run -p 3.13 tools/claims.py stale [--fast] [--verbose]
   uv run -p 3.13 tools/claims.py index [--no-stale] [--fast]
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter, deque
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -239,6 +241,7 @@ class Config:
         excluded_paths: list[str] | None = None,
         trace_ignore_funcs: list[str] | None = None,
         trace_ignore_paths: list[str] | None = None,
+        expected_matrix: list[dict] | None = None,
     ):
         self.claims_dir = claims_dir
         self.paper_dir = paper_dir
@@ -255,6 +258,7 @@ class Config:
             list(TRACE_IGNORE_FUNCS) if trace_ignore_funcs is None else list(trace_ignore_funcs)
         )
         self.trace_ignore_paths = list(trace_ignore_paths) if trace_ignore_paths is not None else []
+        self.expected_matrix = list(expected_matrix) if expected_matrix is not None else []
 
     @property
     def paper_glob(self) -> str:
@@ -316,6 +320,8 @@ def load_config(root: Path, warnings: list[str] | None = None) -> Config:
         cfg.trace_ignore_funcs = [str(x).strip() for x in raw["trace_ignore_funcs"] if str(x).strip()]
     if isinstance(raw.get("trace_ignore_paths"), list):
         cfg.trace_ignore_paths = [norm_rel(str(x)) for x in raw["trace_ignore_paths"] if str(x).strip()]
+    if isinstance(raw.get("expected_matrix"), list):
+        cfg.expected_matrix = [x for x in raw["expected_matrix"] if isinstance(x, dict)]
 
     jraw = raw.get("jobs")
     if isinstance(jraw, dict):
@@ -2378,6 +2384,58 @@ def dvc_coverage(claims: dict[str, Claim], graph: DvcGraph) -> tuple[int, int]:
     return len(referenced & locked), len(locked)
 
 
+def _check_expected_matrix(root: Path, cfg: Config, errors: list[str], warnings: list[str]) -> None:
+    """可选的事前研究契约检查（expected_matrix）：防止缺算例、缺基线或静默样本缩水。"""
+    if not cfg.expected_matrix:
+        return
+    for idx, item in enumerate(cfg.expected_matrix, 1):
+        name = str(item.get("name") or f"matrix#{idx}").strip()
+        raw_file = str(item.get("file") or "").strip()
+        if not raw_file:
+            errors.append(f"研究契约 {name}: 缺少 file 字段")
+            continue
+        fpath = norm_rel(raw_file)
+        p = root / fpath
+        if not p.is_file():
+            errors.append(f"研究契约 {name}: 必交指标文件 {fpath} 不存在")
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+            data = _yaml_load_dvc(text) if p.suffix.lower() in (".yaml", ".yml") else json.loads(text)
+        except (OSError, ValueError, yaml.YAMLError) as ex:
+            errors.append(f"研究契约 {name}: 读取 {fpath} 失败：{ex}")
+            continue
+        req_keys = item.get("required_keys") or []
+        if isinstance(req_keys, list):
+            for rk in req_keys:
+                rk_s = str(rk).strip()
+                if not rk_s:
+                    continue
+                try:
+                    val = resolve_metric_key(data, rk_s, fpath)
+                except LookupError:
+                    errors.append(f"研究契约 {name}: 缺失必交指标键 {fpath}:{rk_s}")
+                    continue
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    errors.append(f"研究契约 {name}: 必交指标键 {fpath}:{rk_s} 为空")
+        min_counts = item.get("min_counts") or {}
+        if isinstance(min_counts, dict):
+            for ck, min_v in min_counts.items():
+                ck_s = str(ck).strip()
+                try:
+                    actual = resolve_metric_key(data, ck_s, fpath)
+                except LookupError:
+                    errors.append(f"研究契约 {name}: 缺失样本/分母计数字段 {fpath}:{ck_s}")
+                    continue
+                try:
+                    if float(actual) < float(min_v):
+                        errors.append(
+                            f"研究契约 {name}: 样本/分母缩水 {fpath}:{ck_s} = {actual} < 契约下限 {min_v}"
+                        )
+                except (TypeError, ValueError):
+                    errors.append(f"研究契约 {name}: 计数字段 {fpath}:{ck_s} = {actual!r} 非数值，无法与下限 {min_v} 比较")
+
+
 def _check_dvcignore(root: Path, graph: DvcGraph, warnings: list[str]) -> None:
     if not graph.has_dvc_yaml:
         return
@@ -2617,6 +2675,7 @@ def check(
                 f"实验 {st} 挂了 {cnt} 条有效证据（超过阈值 {cfg.aggregate_stage_warn_threshold}），建议按表/图拆分为独立 stage"
             )
     _check_dvcignore(root, graph, warnings)
+    _check_expected_matrix(root, cfg, errors, warnings)
 
     for cycle in find_cycles(claims):
         errors.append("依赖成环：" + " → ".join(cycle))
@@ -2695,6 +2754,34 @@ def impact(
             out.append(f"- {x}（{c.label}）：{c.statement}；共用实验 {common}")
         if len(shared) > s_limit:
             out.append(f"- …另有 {len(shared) - s_limit} 条共用实验结论，加 `--verbose` 查看全部")
+
+    # 同前提 / 跨仓关联条目回扫提示（防止上游前提证伪后漏扫同前提兄弟结论，如 Q-012）
+    anchor_nodes: list[Claim] = [s]
+    if s.kind == "Q":
+        anchor_nodes = [claims[tid] for tid in sorted(s.targets) if tid in claims] or [s]
+    shared_premises: set[str] = set()
+    for an in anchor_nodes:
+        for d in an.deps:
+            did = str(d["id"])
+            if ":" in did or (did in claims and claims[did].kind == "D"):
+                shared_premises.add(did)
+    if shared_premises:
+        sibs: list[tuple[str, list[str]]] = []
+        for c in sorted(claims.values(), key=lambda x: x.id):
+            if not c.active or c.kind == "Q" or c.id in path:
+                continue
+            c_deps = {str(d["id"]) for d in c.deps}
+            hit_p = sorted(c_deps & shared_premises)
+            if hit_p:
+                sibs.append((c.id, hit_p))
+        if sibs:
+            out += ["", "## 同前提/跨仓关联条目（证伪回扫提示，仅供核对）", ""]
+            p_limit = len(sibs) if verbose else 15
+            for cid, hit_p in sibs[:p_limit]:
+                c = claims[cid]
+                out.append(f"- {cid}（{c.label}）：{c.statement}；共依前提 {'、'.join(hit_p)}")
+            if len(sibs) > p_limit:
+                out.append(f"- …另有 {len(sibs) - p_limit} 条同前提关联条目，加 `--verbose` 查看全部")
     return out
 
 
@@ -2983,9 +3070,12 @@ def ls(
     rows = []
     for c in sorted(claims.values(), key=lambda c: c.id):
         st = c.computed[0] if c.computed else (c.q_status if c.kind == "Q" else c.status)
+        match_keys = {st, c.label}
+        if c.kind == "D" and c.active and c.basis:
+            match_keys.add(c.basis)
         if (
             (kind and not c.id.startswith(kind.upper() + "-"))
-            or (status and status not in (st, c.label))
+            or (status and status not in match_keys)
             or (stage and stage not in c.stages() and stage not in c.declared_stages)
             or (text and text not in c.statement)
         ):
@@ -3446,6 +3536,134 @@ def _classify_func_coverage(
     return "none", exact_ds, file_ds
 
 
+_FIG_SCRIPT_NAME_RE = re.compile(r"(?:^|/)(?:make_.*fig|plot_|fig_|.*figure).*\.py$", re.I)
+_FIG_CONFIG_NAME_RE = re.compile(
+    r"(figsize|xlim|ylim|zlim|ticks|ticklabels|bbox|rect|pad|margin|color|rgb|rgba|dash|"
+    r"linestyle|ratio|gridspec|levels|bins|alpha|fontsize|dpi|loc|offset|offs|jitter|anchor|pos|"
+    r"inset|axins|width|height|size|bounds|limits|range|grid|layout|subplot|palette|cmap|margins|spacing|aspect)",
+    re.I,
+)
+_FIG_STYLE_CALLS = {
+    "figure", "subplots", "subplots_adjust", "set_xlim", "set_ylim", "set_xticks", "set_yticks",
+    "xlim", "ylim", "xticks", "yticks", "legend", "GridSpec", "tight_layout", "savefig",
+    "inset_axes", "add_axes", "set_position", "make_axes_locatable", "axvspan", "axhspan",
+}
+_TRIVIAL_FIG_FLOATS = {0.0, 1.0, -1.0, 0.5, -0.5, 2.0, 0.25, 0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9}
+_METRIC_WRITE_EXT_RE = re.compile(r"(\.json|\.csv|\.npz|\.parquet|results/)", re.I)
+_FIG_EXPORT_EXT_RE = re.compile(r"\.(?:png|pdf|svg|eps|jpg|jpeg|webp|tex)$", re.I)
+
+
+def _num_const_val(node: ast.AST) -> tuple[bool, float, bool]:
+    """返回 (is_num, float_val, is_float_type)。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return True, float(node.value), isinstance(node.value, float)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        ok, v, is_f = _num_const_val(node.operand)
+        if ok:
+            return True, (-v if isinstance(node.op, ast.USub) else v), is_f
+    return False, 0.0, False
+
+
+def _audit_fig_script(root: Path, rel: str) -> list[str]:
+    """对绘图脚本执行确定性静态审计：拦截硬编码数据数组与向 results/ 写指标文件。"""
+    fp = root / rel
+    if not fp.is_file() or not rel.endswith(".py"):
+        return []
+    try:
+        src = fp.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=rel)
+    except (OSError, SyntaxError):
+        return []
+
+    findings: list[str] = []
+    # 建父节点映射以便识别赋值目标名或样式函数关键字参数
+    parents: dict[int, ast.AST] = {}
+    for par in ast.walk(tree):
+        for ch in ast.iter_child_nodes(par):
+            parents[id(ch)] = par
+
+    def _context_name(node: ast.AST) -> str:
+        cur = node
+        for _ in range(3):
+            par = parents.get(id(cur))
+            if par is None:
+                break
+            if isinstance(par, ast.keyword) and par.arg:
+                return par.arg
+            if isinstance(par, ast.Assign):
+                names = [t.id for t in par.targets if isinstance(t, ast.Name)]
+                if names:
+                    return names[0]
+            if isinstance(par, ast.AnnAssign) and isinstance(par.target, ast.Name):
+                return par.target.id
+            if isinstance(par, ast.Call):
+                fn = par.func.attr if isinstance(par.func, ast.Attribute) else (par.func.id if isinstance(par.func, ast.Name) else "")
+                if fn in _FIG_STYLE_CALLS:
+                    return fn
+            cur = par
+        return ""
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) >= 3:
+            parsed_elts = [_num_const_val(e) for e in node.elts]
+            if all(ok for ok, _, _ in parsed_elts):
+                nontrivial_floats = [v for _, v, is_f in parsed_elts if is_f and v not in _TRIVIAL_FIG_FLOATS]
+                if len(nontrivial_floats) >= 2:
+                    ctx = _context_name(node)
+                    if ctx and (_FIG_CONFIG_NAME_RE.search(ctx) or ctx in _FIG_STYLE_CALLS):
+                        continue
+                    preview = ", ".join(f"{v:g}" for _, v, _ in parsed_elts[:5])
+                    if len(parsed_elts) > 5:
+                        preview += ", …"
+                    findings.append(
+                        f"硬编码数据数组 `{rel}:L{node.lineno}`"
+                        + (f" ({ctx})" if ctx else "")
+                        + f" = [{preview}]（共 {len(parsed_elts)} 项；绘图脚本禁止手写未溯源数据数组）"
+                    )
+        elif isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            src_seg = ast.get_source_segment(src, node) or ""
+            if fn_name in ("dump", "safe_dump", "to_csv", "to_json", "save", "savez", "savez_compressed"):
+                if not _FIG_EXPORT_EXT_RE.search(src_seg):
+                    findings.append(
+                        f"绘图脚本写数据/指标 `{rel}:L{node.lineno}` 调用 `{fn_name}(...)`（绘图脚本应保持只读渲染，指标须由上游计算 stage 产出）"
+                    )
+            elif fn_name == "write_text" and _METRIC_WRITE_EXT_RE.search(src_seg) and not _FIG_EXPORT_EXT_RE.search(src_seg):
+                findings.append(
+                    f"绘图脚本写数据/指标 `{rel}:L{node.lineno}` 调用 `write_text(...)` 疑似写入指标/结果文件"
+                )
+            elif fn_name == "open":
+                mode_str = ""
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    mode_str = node.args[1].value
+                for kw in node.keywords:
+                    if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        mode_str = kw.value.value
+                if any(ch in mode_str for ch in ("w", "a", "x")) and _METRIC_WRITE_EXT_RE.search(src_seg) and not _FIG_EXPORT_EXT_RE.search(src_seg):
+                    findings.append(
+                        f"绘图脚本写数据/指标 `{rel}:L{node.lineno}` 以 `{mode_str}` 模式打开疑似指标/结果文件"
+                    )
+    return findings
+
+
+def _discover_fig_scripts(root: Path, stage_records: list[dict], graph: DvcGraph, cfg: Config) -> list[str]:
+    """发现闭包内与 dvc.yaml 中涉及的所有绘图脚本（包含被 trace_ignore_paths 折叠的脚本）。"""
+    cands: set[str] = set()
+    all_stages = [rec["sinfo"] for rec in stage_records] or list(graph.named_stages.values())
+    for sinfo in all_stages:
+        for rel in list(_extract_cmd_entries(root, sinfo.cmd)) + list(sinfo.deps):
+            nrel = norm_rel(rel)
+            if not nrel.endswith(".py") or not (root / nrel).is_file():
+                continue
+            if _FIG_SCRIPT_NAME_RE.search(nrel) or any(_matches_ignore_path(nrel, ip) for ip in cfg.trace_ignore_paths):
+                cands.add(nrel)
+    return sorted(cands)
+
+
 def trace(
     root: Path,
     claims: dict[str, Claim],
@@ -3458,6 +3676,8 @@ def trace(
     all_funcs: bool = False,
     summary_only: bool = False,
     diff_ref: str | None = None,
+    check_figs: bool = False,
+    fig_violations_out: list[str] | None = None,
 ) -> list[str]:
     """纵向审查全景抽离：从目标结论反查流程(Stage↔Data)、本仓函数与常量(AST)、参数证据、热点排序与增量 diff。"""
     closure_ids = local_dep_closure(claims, seed_ids)
@@ -3549,6 +3769,16 @@ def trace(
             risk_lines.append(f"- ⚠ 暂定假设 {d.id}：{d.statement}" + (f" [边界: {sc}]" if sc else ""))
     for sr in stale_refs:
         risk_lines.append(f"- ⚠ {sr}")
+    fig_scripts_audited: list[str] = []
+    fig_findings: list[str] = []
+    if check_figs:
+        fig_scripts_audited = _discover_fig_scripts(root, stage_records, graph, cfg)
+        for fs in fig_scripts_audited:
+            for item in _audit_fig_script(root, fs):
+                fig_findings.append(item)
+                risk_lines.append(f"- ❌ 绘图脚本审计：{item}")
+        if fig_violations_out is not None:
+            fig_violations_out.extend(fig_findings)
     if cfg.excluded_paths:
         for st in topo_stages:
             sinfo = graph.named_stages[st]
@@ -3694,6 +3924,9 @@ def trace(
         return out
 
     if summary_only:
+        if check_figs:
+            out += ["", f"## 绘图脚本静态审计（--check-figs，共扫描 {len(fig_scripts_audited)} 个脚本）", ""]
+            out.extend([f"- ❌ {x}" for x in fig_findings] or ["- ✓ 未检出硬编码数据数组或指标写入"])
         out += ["", "## 4. 风险、假设与未决质疑", ""] + (risk_lines or ["- 无"])
         return out
 
@@ -3775,8 +4008,503 @@ def trace(
     out.extend(ev_lines or ["- 指标：（无）"])
 
     # 4. 风险、假设与未决质疑
+    if check_figs:
+        out += ["", f"## 绘图脚本静态审计（--check-figs，共扫描 {len(fig_scripts_audited)} 个脚本）", ""]
+        out.extend([f"- ❌ {x}" for x in fig_findings] or ["- ✓ 未检出硬编码数据数组或指标写入"])
     out += ["", "## 4. 风险、假设与未决质疑", ""] + (risk_lines or ["- 无"])
     return out
+
+
+# ============================================================================
+# 7.5 确定性数值-文档反漂移校验（verify-doc：精确词元上下文 + 诱饵校准）
+# ============================================================================
+
+_DOC_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,}|[\u4e00-\u9fff]{2,}")
+_DOC_STOPWORDS = {
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "have", "has",
+    "not", "all", "but", "can", "into", "over", "under", "results", "metrics", "json", "yaml",
+    "summary", "value", "table", "figure", "fig", "section", "paper", "model", "data",
+    "rows", "cases", "scen", "eval", "mean", "max", "min", "std", "test", "val", "train",
+    "我们", "以及", "通过", "进行", "采用", "基于", "其中", "结果", "指标", "数据", "论文", "模型", "对比", "方法",
+}
+_DOC_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.§#\-/:])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(\\?%|pp|ms|MW|MVA|Mvar|kV|pu|s|×|x)?(?![A-Za-z0-9_./])"
+)
+_DOC_REV_RE = re.compile(r"(?:git_rev|commit|快照|提交)\s*[:：=]?\s*`?([0-9a-f]{7,40})`?", re.I)
+_RATE_METRIC_RE = re.compile(
+    r"(rate|ratio|pct|percent|prob|auroc|auprc|auc|f1|fdr|r1u|r2|cost|c_eq|saving|miss|err|drift|acc|recall|prec|cov|survival|ub|lb)",
+    re.I,
+)
+_PCT_METRIC_RE = re.compile(r"(pct|percent)", re.I)
+_COUNT_LEAF_RE = re.compile(r"(?:^|_)(?:k|n|cnt|count|num|total|params|buses|units|frames|epochs|seeds|steps|unit)$", re.I)
+_MULT_METRIC_RE = re.compile(r"(ratio|mult|speedup|factor|scale|gain|jump|surge)", re.I)
+_TIME_UNIT_RE = re.compile(r"^(?:ms|s)$")
+_AGG_LEAF_SEGS = {"mean", "median", "max", "min", "std", "p50", "p95", "p99", "value", "val", "agg"}
+_COMMON_RETIRED_NUMS = {
+    Decimal("0"), Decimal("0.0"), Decimal("0.5"), Decimal("1"), Decimal("1.0"), Decimal("1.5"),
+    Decimal("2"), Decimal("2.0"), Decimal("5"), Decimal("5.0"), Decimal("10"), Decimal("10.0"),
+    Decimal("50"), Decimal("50.0"), Decimal("95"), Decimal("95.0"), Decimal("100"), Decimal("100.0"),
+}
+
+
+def _extract_doc_text(path: Path) -> str:
+    """读取 .md / .tex / .txt 或 .pptx（纯标准库解析 slide XML）为按行文本。"""
+    suf = path.suffix.lower()
+    if suf == ".pptx":
+        lines: list[str] = []
+        with zipfile.ZipFile(path, "r") as zf:
+            slide_names = sorted(
+                (n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                key=lambda s: int(re.search(r"(\d+)", s).group(1)),
+            )
+            for idx, sname in enumerate(slide_names, 1):
+                xml_bytes = zf.read(sname)
+                root_el = ET.fromstring(xml_bytes)
+                texts = [el.text.strip() for el in root_el.iter() if el.tag.endswith("}t") and el.text and el.text.strip()]
+                if texts:
+                    lines.append(f"[Slide {idx}] " + " ".join(texts))
+        return "\n".join(lines)
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _doc_tokens(text: str) -> set[str]:
+    toks: set[str] = set()
+    for raw in _DOC_TOKEN_RE.findall(text):
+        low = raw.lower().strip("._-")
+        if len(low) < 2 or low in _DOC_STOPWORDS:
+            continue
+        toks.add(low)
+        if any(sep in low for sep in ("_", ".", "-")):
+            for sub in re.split(r"[_.\-]+", low):
+                if len(sub) >= 2 and sub not in _DOC_STOPWORDS:
+                    toks.add(sub)
+    return toks
+
+
+def _metric_key_tokens(metric_spec: str) -> tuple[set[str], set[str]]:
+    """提取指标键的普通词元与叶子段高区分度复合键（如 median_ratio / nc_fdr / frame_ms_median；排除路径中段模型/算例名）。"""
+    key_part = metric_spec.split(":", 1)[1] if ":" in metric_spec else metric_spec
+    segs = [seg.lower().strip("_-") for seg in re.split(r"[./\[\]]+", key_part) if seg.strip("_-")]
+    all_toks: set[str] = set()
+    compound_toks: set[str] = set()
+    for seg in segs:
+        if len(seg) < 2 or seg in _DOC_STOPWORDS:
+            continue
+        all_toks.add(seg)
+        for sub in seg.split("_"):
+            if len(sub) >= 2 and sub not in _DOC_STOPWORDS:
+                all_toks.add(sub)
+    # 仅取最末端的实际指标叶子名（若末尾为 mean/max/min 等聚合词，则前溯一位）作为复合键
+    leaf_seg = ""
+    for seg in reversed(segs):
+        if seg not in _AGG_LEAF_SEGS:
+            leaf_seg = seg
+            break
+    if leaf_seg and "_" in leaf_seg and len(leaf_seg) >= 4 and leaf_seg not in _DOC_STOPWORDS:
+        compound_toks.add(leaf_seg)
+    return all_toks, compound_toks
+
+
+def _dec_info(num_str: str) -> tuple[Decimal | None, int]:
+    clean = num_str.replace(",", "").strip()
+    try:
+        d = Decimal(clean)
+        if not d.is_finite():
+            return None, 0
+        exp = d.as_tuple().exponent
+        dp = -exp if isinstance(exp, int) and exp < 0 else 0
+        return d, dp
+    except (InvalidOperation, ValueError):
+        return None, 0
+
+
+def _build_claim_number_catalog(root: Path, claims: dict[str, Claim]) -> tuple[list[dict], list[dict]]:
+    active_cat: list[dict] = []
+    retired_cat: list[dict] = []
+    for c in sorted(claims.values(), key=lambda x: x.id):
+        if c.kind == "Q":
+            continue
+        claim_toks = _doc_tokens(f"{c.id} {c.statement} {c.meta.get('scope') or ''}")
+        for e in c.evidence:
+            val_raw = e.get("value")
+            if val_raw is None or isinstance(val_raw, bool):
+                continue
+            d_val, dp = _dec_info(str(val_raw))
+            if d_val is None:
+                continue
+            metric_s = str(e.get("metric") or "")
+            st = str(e.get("stage") or "")
+            m_toks, m_compound = _metric_key_tokens(metric_s)
+            toks = set(claim_toks) | _doc_tokens(f"{st} {metric_s}") | m_toks
+            cur_val = d_val
+            if c.active and ":" in metric_s:
+                mp, _ = split_metric_spec(metric_s)
+                if (root / norm_rel(mp)).is_file():
+                    try:
+                        live = metric_value(root, metric_s)
+                        ld, _ = _dec_info(str(live))
+                        if ld is not None:
+                            cur_val = ld
+                    except Exception:
+                        pass
+            leaf_seg = ""
+            key_segs = [seg.lower().strip("_-") for seg in re.split(r"[./\[\]]+", metric_s.split(":", 1)[1] if ":" in metric_s else metric_s) if seg.strip("_-")]
+            for seg in reversed(key_segs):
+                if seg not in _AGG_LEAF_SEGS:
+                    leaf_seg = seg
+                    break
+            is_count_leaf = bool(leaf_seg and _COUNT_LEAF_RE.search(leaf_seg))
+            is_rate = bool(
+                not is_count_leaf and (
+                    (Decimal("0") < abs(cur_val) < Decimal("1"))
+                    or (dp >= 1 and abs(cur_val) <= Decimal("1.5"))
+                    or (leaf_seg and _RATE_METRIC_RE.search(leaf_seg))
+                )
+            )
+            is_mult = bool(leaf_seg and _MULT_METRIC_RE.search(leaf_seg))
+            is_time = bool(re.search(r"(?:_ms|_s|time|latency|sec|dur|elapsed)\b", leaf_seg or metric_s, re.I))
+            scope_stage_toks = set(claim_toks) | _doc_tokens(st)
+            rec = {
+                "cid": c.id, "stage": st, "metric": metric_s, "status": c.status or "active",
+                "val_str": str(val_raw), "val_dec": cur_val, "snap_dec": d_val, "dp": dp,
+                "tokens": toks, "claim_tokens": scope_stage_toks,
+                "metric_tokens": m_toks, "compound_tokens": m_compound,
+                "is_rate": is_rate, "is_mult": is_mult, "is_time": is_time,
+            }
+            if c.active:
+                active_cat.append(rec)
+            else:
+                retired_cat.append(rec)
+    return active_cat, retired_cat
+
+
+def _unit_compatible(unit: str, ref: dict) -> bool:
+    if unit == "%":
+        return ref["is_rate"] or bool(_PCT_METRIC_RE.search(ref["metric"]))
+    if _TIME_UNIT_RE.match(unit):
+        return ref["is_time"] or not ref["is_rate"]
+    if unit in ("×", "x"):
+        return ref["is_mult"] or not ref["is_rate"]
+    return True
+
+
+def _num_matches_ref(doc_val: Decimal, doc_clean: str, dp: int, unit: str, ref: dict) -> bool:
+    snap_s = ref["val_str"]
+    cur_v = ref["val_dec"]
+    # 防止 0.0 / 1.0 / 1.0× 粗精度半步容差误配到非零小数（如 0.0436 / 0.9919）
+    if doc_val == 0:
+        return abs(cur_v) <= Decimal("1e-6") or abs(ref["snap_dec"]) <= Decimal("1e-6")
+    if dp <= 1 and abs(doc_val) == Decimal("1") and unit in ("", "×", "x"):
+        return abs(cur_v - doc_val) <= Decimal("0.005") or abs(ref["snap_dec"] - doc_val) <= Decimal("0.005")
+    # 1) 同量纲直接匹配（以文档展示精度检验精确锁定值，或以快照精度检验文档值）
+    if dp == 0 and abs(doc_val) < Decimal("10"):
+        if doc_val == cur_v or doc_val == ref["snap_dec"]:
+            return True
+    else:
+        if same_as_snapshot(cur_v, doc_clean) or same_as_snapshot(ref["snap_dec"], doc_clean) or same_as_snapshot(doc_val, snap_s):
+            return True
+    # 2) 百分比展示 vs 比例锁定值（如文档 "3.04%" vs JSON 0.03035069）
+    if unit == "%" and ref["is_rate"] and abs(cur_v) <= Decimal("1.5"):
+        if dp == 0 and doc_val in (Decimal("1"), Decimal("2"), Decimal("5"), Decimal("10"), Decimal("50"), Decimal("100")):
+            # 粗整数百分比仅精确匹配（如 1% 匹配 0.01，不把 0.0066 误判为 1%）
+            scaled = doc_val / Decimal("100")
+            if abs(cur_v - scaled) <= Decimal("0.0005") or abs(ref["snap_dec"] - scaled) <= Decimal("0.0005"):
+                return True
+        else:
+            scaled = doc_val / Decimal("100")
+            scaled_s = format(scaled, f".{dp + 2}f")
+            if same_as_snapshot(cur_v, scaled_s) or same_as_snapshot(ref["snap_dec"], scaled_s) or same_as_snapshot(scaled, snap_s):
+                return True
+    # 3) 文档比例 vs 台账百分数字段（如文档 0.82 vs pct 字段 82.0）
+    if not unit and dp >= 1 and abs(doc_val) <= Decimal("1.5") and abs(cur_v) > Decimal("1.5") and _PCT_METRIC_RE.search(ref["metric"]):
+        scaled100 = doc_val * Decimal("100")
+        scaled100_s = format(scaled100, f".{max(0, dp - 2)}f")
+        if same_as_snapshot(cur_v, scaled100_s) or same_as_snapshot(scaled100, snap_s):
+            return True
+    return False
+
+
+def _is_complement(doc_val: Decimal, unit: str, ref: dict) -> bool:
+    """识别互补展示（如 C_eq = 0.0436 时文档写省算力 95.64%）。"""
+    rv = ref["val_dec"]
+    if not ref["is_rate"] or not (Decimal("0") <= rv <= Decimal("1")):
+        return False
+    cmp_v = doc_val / Decimal("100") if unit == "%" else doc_val
+    return abs((Decimal("1") - rv) - cmp_v) <= Decimal("0.005")
+
+
+def _extract_doc_numbers(text: str) -> list[dict]:
+    """抽离文档中的候选实证数值及其上下文窗口（过滤代码块、日期、年份、章节号、文件名行号与条目编号）。"""
+    out: list[dict] = []
+    in_fence = False
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped:
+            continue
+        # 剥离 URL、ISO 日期、条目编号、行号引用与短哈希
+        cleaned = re.sub(r"https?://\S+|file://\S+", " ", raw_line)
+        cleaned = re.sub(r"\b(?:19|20)\d{2}[-/.]\d{1,2}(?:[-/.]\d{1,2})?\b", " ", cleaned)
+        cleaned = re.sub(r"\bL\d+(?:-L?\d+)?\b", " ", cleaned)
+        cleaned = re.sub(r"\b[0-9a-f]{7,40}\b", " ", cleaned)
+        explicit_ids = set(re.findall(r"\b[DCQ]-\d{3,}\b", raw_line))
+        scan_line = re.sub(r"\b[DCQ]-\d{3,}\b", " ", cleaned)
+        for m in _DOC_NUM_RE.finditer(scan_line):
+            num_s = m.group(1)
+            unit_raw = (m.group(2) or "").strip()
+            unit = "%" if unit_raw == r"\%" else unit_raw
+            d_val, dp = _dec_info(num_s)
+            if d_val is None:
+                continue
+            if dp == 0 and not unit:
+                if abs(d_val) < 100 or (1990 <= d_val <= 2035):
+                    continue
+            lo = max(0, m.start() - 90)
+            hi = min(len(scan_line), m.end() + 90)
+            ctx_raw = scan_line[lo:hi]
+            llo = max(0, m.start() - 36)
+            lhi = min(len(scan_line), m.end() + 36)
+            local_raw = scan_line[llo:lhi]
+            # 从原文同范围找紧邻条目编号（排除路径引用如 claims/C-010.md）
+            orig_lo = max(0, m.start() - 48)
+            orig_hi = min(len(raw_line), m.end() + 48)
+            local_ids = set(re.findall(r"(?<![/\\])\b([DCQ]-\d{3,})\b(?!\.md\b)", raw_line[orig_lo:orig_hi]))
+            out.append({
+                "lineno": lineno,
+                "raw": f"{num_s}{unit}",
+                "num_str": num_s.replace(",", ""),
+                "unit": unit,
+                "val_dec": d_val,
+                "dp": dp,
+                "ctx_tokens": _doc_tokens(ctx_raw),
+                "local_tokens": _doc_tokens(local_raw),
+                "explicit_ids": explicit_ids,
+                "local_ids": local_ids,
+                "snippet": " ".join(ctx_raw.split())[:110],
+            })
+    return out
+
+
+def verify_doc(
+    root: Path,
+    claims: dict[str, Claim],
+    doc_paths: list[str],
+    *,
+    cfg: Config,
+    fail_on_stale_rev: bool = False,
+) -> tuple[dict, int]:
+    """确定性数值-文档反漂移校验：返回 (结构化报告字典, 退出码)。"""
+    active_cat, retired_cat = _build_claim_number_catalog(root, claims)
+    active_by_cid: dict[str, list[dict]] = {}
+    for r in active_cat:
+        active_by_cid.setdefault(r["cid"], []).append(r)
+    report: dict = {"docs": [], "hard_conflicts": 0, "stale_rev_docs": 0}
+
+    for raw_p in doc_paths:
+        p = Path(raw_p)
+        if not p.is_absolute():
+            p = (root / p).resolve()
+        if not p.is_file():
+            report["docs"].append({"path": raw_p, "error": f"文件不存在：{raw_p}"})
+            report["hard_conflicts"] += 1
+            continue
+        text = _extract_doc_text(p)
+
+        # 1. 基线 git_rev 时效检查
+        stale_rev_info: dict | None = None
+        head_chunk = "\n".join(text.splitlines()[:45])
+        rm = _DOC_REV_RE.search(head_chunk)
+        if rm:
+            rev = rm.group(1)
+            if _git_commit_exists(root, rev) is True:
+                rlog = git(root, "log", "--oneline", f"{rev}..HEAD", "--", cfg.claims_dir)
+                newer = [ln.strip() for ln in rlog.stdout.splitlines() if ln.strip()] if rlog.returncode == 0 else []
+                if newer:
+                    stale_rev_info = {"doc_rev": rev, "newer_claims_commits": newer[:8], "total_newer": len(newer)}
+                    report["stale_rev_docs"] += 1
+
+        # 2. 数值上下文 + 诱饵校准匹配
+        cands = _extract_doc_numbers(text)
+        certified: list[dict] = []
+        conflicts: list[dict] = []
+        triage: list[dict] = []
+
+        for cand in cands:
+            v = cand["val_dec"]
+            num_clean = cand["num_str"]
+            dp = cand["dp"]
+            unit = cand["unit"]
+            ctoks = cand["ctx_tokens"]
+            ltoks = cand["local_tokens"]
+            eids = cand["explicit_ids"]
+            lids = cand["local_ids"]
+
+            # (a) 尝试匹配活跃台账
+            best_match: tuple[int, dict] | None = None
+            for ref in active_cat:
+                if not _unit_compatible(unit, ref):
+                    continue
+                if _num_matches_ref(v, num_clean, dp, unit, ref):
+                    ov = len(ctoks & ref["tokens"]) + len(ltoks & ref["metric_tokens"]) + (3 if ref["cid"] in eids else 0)
+                    if best_match is None or ov > best_match[0]:
+                        best_match = (ov, ref)
+
+            if best_match is not None and best_match[0] >= 1:
+                ov, ref = best_match
+                # 10 组邻近诱饵秩检验（Alfaqeeh et al. 2026）
+                step = Decimal(1).scaleb(-dp) if dp > 0 else Decimal(1)
+                decoy_beats = 0
+                if ref["cid"] not in eids:
+                    for k in (-5, -4, -3, -2, -1, 1, 2, 3, 4, 5):
+                        dv = v + Decimal(k) * step
+                        dv_s = format(dv, f".{dp}f") if dp > 0 else str(int(dv))
+                        d_best = 0
+                        for r2 in active_cat:
+                            if _unit_compatible(unit, r2) and _num_matches_ref(dv, dv_s, dp, unit, r2):
+                                d_best = max(d_best, len(ctoks & r2["tokens"]) + len(ltoks & r2["metric_tokens"]))
+                        if d_best >= ov:
+                            decoy_beats += 1
+                if decoy_beats <= 1:
+                    certified.append({
+                        "lineno": cand["lineno"], "raw": cand["raw"],
+                        "claim_id": ref["cid"], "metric": ref["metric"], "locked": ref["val_str"],
+                        "overlap": ov, "decoy_beats": decoy_beats,
+                    })
+                    continue
+
+            # (b) 硬冲突 1：命中已撤回/已替代旧条目的非平凡数值，且未命中任何活跃条目
+            if (dp >= 1 or abs(v) >= Decimal("100")) and v not in _COMMON_RETIRED_NUMS and retired_cat:
+                best_ret: tuple[int, dict] | None = None
+                for r in retired_cat:
+                    if not _unit_compatible(unit, r):
+                        continue
+                    if _num_matches_ref(v, num_clean, dp, unit, r):
+                        ov = len(ctoks & r["tokens"]) + (3 if r["cid"] in eids else 0)
+                        if ov >= 2 and (best_ret is None or ov > best_ret[0]):
+                            best_ret = (ov, r)
+                if best_ret is not None:
+                    conflicts.append({
+                        "kind": "retired_number", "lineno": cand["lineno"], "raw": cand["raw"],
+                        "claim_id": best_ret[1]["cid"], "metric": best_ret[1]["metric"],
+                        "locked": best_ret[1]["val_str"], "retired_status": best_ret[1]["status"],
+                        "snippet": cand["snippet"],
+                    })
+                    continue
+
+            # (c) 硬冲突 2：紧邻显式引用活跃条目（±48 字符内 C-xxx），且唯一绑定该条目指标但数值冲突
+            conflict_found = False
+            check_ids = sorted(lids)
+            for eid in check_ids:
+                refs_for_id = [r for r in active_by_cid.get(eid, []) if _unit_compatible(unit, r)]
+                if not refs_for_id:
+                    continue
+                if any(_num_matches_ref(v, num_clean, dp, unit, r) or _is_complement(v, unit, r) for r in refs_for_id):
+                    continue
+                target_ref: dict | None = None
+                if len(refs_for_id) == 1:
+                    r0 = refs_for_id[0]
+                    rv = r0["val_dec"]
+                    cmp_v = (v / Decimal("100")) if (unit == "%" and r0["is_rate"] and abs(rv) <= Decimal("1.5")) else v
+                    if rv != 0 and cmp_v != 0 and Decimal("0.1") <= abs(cmp_v / rv) <= Decimal("10"):
+                        target_ref = r0
+                else:
+                    scored = [(len(ltoks & r["metric_tokens"]), r) for r in refs_for_id]
+                    scored.sort(key=lambda x: x[0], reverse=True)
+                    if scored[0][0] >= 1 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
+                        target_ref = scored[0][1]
+                if target_ref is not None:
+                    conflicts.append({
+                        "kind": "conflict_active", "lineno": cand["lineno"], "raw": cand["raw"],
+                        "claim_id": target_ref["cid"], "metric": target_ref["metric"],
+                        "locked": target_ref["val_str"], "snippet": cand["snippet"],
+                    })
+                    conflict_found = True
+                    break
+            if conflict_found:
+                continue
+
+            # (d) 硬冲突 3：无显式编号，但局部窗口精确命中某活跃条目的复合指标键（如 median_ratio / nc_fdr）+ 强上下文重叠
+            matched_compound: list[tuple[int, dict]] = []
+            for r in active_cat:
+                if not r["compound_tokens"] or not _unit_compatible(unit, r):
+                    continue
+                hit_c = ltoks & r["compound_tokens"]
+                if hit_c and len(ctoks & r["claim_tokens"]) >= 2:
+                    matched_compound.append((len(hit_c) * 10 + len(ctoks & r["tokens"]), r))
+            if matched_compound:
+                if not any(_num_matches_ref(v, num_clean, dp, unit, r) or _is_complement(v, unit, r) for _, r in matched_compound):
+                    matched_compound.sort(key=lambda x: x[0], reverse=True)
+                    r_top = matched_compound[0][1]
+                    rv = r_top["val_dec"]
+                    cmp_v = (v / Decimal("100")) if (unit == "%" and r_top["is_rate"] and abs(rv) <= Decimal("1.5")) else v
+                    if rv != 0 and cmp_v != 0 and (cmp_v > 0) == (rv > 0) and Decimal("0.2") <= abs(cmp_v / rv) <= Decimal("5"):
+                        conflicts.append({
+                            "kind": "conflict_metric_key", "lineno": cand["lineno"], "raw": cand["raw"],
+                            "claim_id": r_top["cid"], "metric": r_top["metric"],
+                            "locked": r_top["val_str"], "snippet": cand["snippet"],
+                        })
+                        continue
+
+            triage.append({"lineno": cand["lineno"], "raw": cand["raw"], "snippet": cand["snippet"]})
+
+        report["hard_conflicts"] += len(conflicts)
+        report["docs"].append({
+            "path": raw_p,
+            "total_numbers": len(cands),
+            "certified_count": len(certified),
+            "conflict_count": len(conflicts),
+            "triage_count": len(triage),
+            "stale_rev": stale_rev_info,
+            "conflicts": conflicts,
+            "certified": certified[:30],
+            "triage_sample": triage[:15],
+        })
+
+    exit_code = 1 if (report["hard_conflicts"] > 0 or (fail_on_stale_rev and report["stale_rev_docs"] > 0)) else 0
+    return report, exit_code
+
+
+def format_verify_doc(report: dict) -> str:
+    lines = ["# 数值-文档反漂移校验报告（verify-doc）", ""]
+    for d in report["docs"]:
+        if "error" in d:
+            lines.append(f"- ❌ {d['error']}")
+            continue
+        lines.append(
+            f"## {d['path']}（候选数 {d['total_numbers']}：✓ 已绑定一致 {d['certified_count']} / "
+            f"❌ 冲突 {d['conflict_count']} / ? 待分诊抽查 {d['triage_count']}）"
+        )
+        if d.get("stale_rev"):
+            sr = d["stale_rev"]
+            lines.append(
+                f"- ⚠ 文档基线滞后：文档标注 `{sr['doc_rev']}`，其后 `claims/` 新增 {sr['total_newer']} 次提交"
+                f"（最近：{'; '.join(sr['newer_claims_commits'][:3])}）"
+            )
+        if d["conflicts"]:
+            lines.append("- **硬冲突（红牌，须核实或刷新文档）**：")
+            for c in d["conflicts"]:
+                tag = "疑似残留已撤回/替代旧数" if c["kind"] == "retired_number" else "与最新台账冲突"
+                lines.append(
+                    f"  - ❌ L{c['lineno']} `{c['raw']}` [{tag}] → {c['claim_id']} `{c['metric']}` 锁定值 `{c['locked']}` | {c['snippet']}"
+                )
+        else:
+            lines.append("- ✓ 未检出与台账矛盾或已撤回旧数残留")
+        if d["certified"]:
+            lines.append(f"- **已绑定一致样例（展示前 {len(d['certified'])}/{d['certified_count']} 条）**：")
+            for c in d["certified"][:10]:
+                lines.append(
+                    f"  - ✓ L{c['lineno']} `{c['raw']}` ↔ {c['claim_id']} `{c['metric']}` = `{c['locked']}` (overlap={c['overlap']}, decoy={c['decoy_beats']}/10)"
+                )
+        if d["triage_sample"]:
+            lines.append(
+                f"- **未自动匹配分诊队列（展示前 {len(d['triage_sample'])}/{d['triage_count']} 条；注：未匹配仅作抽查提示，非直接判造假）**："
+            )
+            for t in d["triage_sample"][:8]:
+                lines.append(f"  - ? L{t['lineno']} `{t['raw']}` | {t['snippet']}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 # ============================================================================
@@ -5435,6 +6163,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stale", action="store_true", help="不查过期，快")
     p.add_argument("--fast", action="store_true", help="快速过期检查")
     p.add_argument("--all-funcs", action="store_true", help="不折叠 trace_ignore_funcs/paths 中的杂役函数")
+    p.add_argument("--check-figs", action="store_true", help="静态审计绘图脚本：拦截硬编码数据数组与向 results/ 写指标（发现违例退出码 1）")
+
+    p = sub.add_parser("verify-doc", parents=[sub_common], help="确定性数值-文档反漂移校验（支持 .md/.tex/.txt/.pptx，上下文匹配+诱饵校准）")
+    p.add_argument("docs", nargs="+", help="待核验的文档路径列表")
+    p.add_argument("--fail-on-stale-rev", action="store_true", help="文档标注的 git_rev 落后于最新 claims/ 提交时返回退出码 1")
+    p.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出结果")
 
     p = sub.add_parser("impact", parents=[sub_common], help="列出依赖某个条目（或被某质疑影响）的全部下游")
     p.add_argument("id")
@@ -5610,6 +6344,14 @@ def _run_main(argv: list[str] | None = None) -> int:
         print(f"找不到 {a.id}", file=sys.stderr)
         return 1
 
+    if a.cmd == "verify-doc":
+        rep, rc = verify_doc(root, claims, a.docs, cfg=cfg, fail_on_stale_rev=a.fail_on_stale_rev)
+        if a.as_json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(format_verify_doc(rep))
+        return rc
+
     if a.cmd == "trace":
         if a.ids:
             missing = [x for x in a.ids if x not in claims]
@@ -5642,12 +6384,14 @@ def _run_main(argv: list[str] | None = None) -> int:
         for cid in sorted(closure):
             st_obj.get(cid)
         graph = DvcGraph(root)
+        fig_viols: list[str] = []
         rows = trace(
             root, claims, tags, seed_ids, cfg=cfg, graph=graph, br=br,
             all_funcs=a.all_funcs, summary_only=a.summary, diff_ref=a.diff,
+            check_figs=a.check_figs, fig_violations_out=fig_viols,
         )
         print("\n".join(rows))
-        return 0
+        return 1 if (a.check_figs and fig_viols) else 0
 
     if a.cmd == "impact":
         compute_status(claims, None, br.ext, br.ext_detail)
@@ -5687,6 +6431,8 @@ def _run_main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "check":
         def _cat_msg(msg: str) -> str:
+            if "研究契约" in msg:
+                return "研究契约"
             if any(k in msg for k in ("上游", "下游", "_links.yaml", "commit")):
                 return "跨仓桥接"
             if any(k in msg for k in ("论文", "探索路径", "excluded_paths")):

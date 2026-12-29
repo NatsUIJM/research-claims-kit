@@ -35,9 +35,10 @@ v2 废弃冗余的 `A-` 前缀，收敛为 **3 类平级条目**（`D- / C- / Q-
 
 平时探索期零手填函数账；在**工程小算例冒烟定型**或**论文收口成文前**运行：
 ```bash
-uv run -p 3.13 tools/claims.py trace --paper              # 全篇进论文结论（含顶部热点 Top-10）
+uv run -p 3.13 tools/claims.py trace --paper --check-figs # 全篇进论文结论（含热点 Top-10 与绘图脚本静态审计）
 uv run -p 3.13 tools/claims.py trace --paper --summary    # 重型仓库先看覆盖汇总、热点 Top-10 与风险
 uv run -p 3.13 tools/claims.py trace --paper --diff <ref> # 增量复审：仅列相对 <ref> 新增/改动函数与新增常量
+uv run -p 3.13 tools/claims.py verify-doc docs/report.md docs/slides.pptx  # 数值-文档反漂移校验
 uv run -p 3.13 tools/claims.py trace C-012 --all-funcs    # 展开全部函数（含忽略列表中的杂役函数）
 ```
 `trace` 联合 `dvc.yaml` 传递闭包与 Python 标准库 `ast`（含函数体内延迟 `import` 与轻量回调符号追踪），自动输出纵审底稿（保持退出码 `0` 作复审底稿，硬门禁由 `check --strict` 与 `Q-` 承担）：
@@ -60,7 +61,8 @@ uv run -p 3.13 tools/claims.py trace C-012 --all-funcs    # 展开全部函数�
 | `out_of_scope` | `[]` | 明确不做项列表，固定显示在 `RESEARCH.md` 顶部 |
 | `excluded_paths` | `["work"]` | 禁止进论文结论关联的探索目录前缀 |
 | `trace_ignore_funcs` | `["parse_args", "_build_parser"]` | `trace` 严格折叠的杂役函数名（不默认隐藏 `main`） |
-| `trace_ignore_paths` | `[]` | `trace` 严格折叠的杂役路径（支持前缀与 glob，如 `**/make_*figs*.py`） |
+| `trace_ignore_paths` | `[]` | `trace` 严格折叠的杂役路径（支持前缀与 glob，如 `**/make_*figs*.py`；加 `--check-figs` 仍审计其硬编码与写指标行为） |
+| `expected_matrix` | `[]` | 可选事前研究契约（仅开放式主实验填写，声明 `file`、`required_keys` 与 `min_counts`，`check` 自动拦缺失与分母缩水） |
 | `claims_dir` | `"claims"` | 结论文件目录 |
 | `paper_dir` | `"paper"` | 文档/论文目录 |
 | `source_paths` | `["code", "data", "params.yaml", "dvc.yaml"]` | 非 DVC `runinfo` 与 `accept --strict-repo` 核对范围 |
@@ -101,5 +103,5 @@ uv run -p 3.13 tools/claims.py archive-reset _archive/phase1
 - **兼容重构豁免**：`attest-compat <stage> --test-cmd "<回归命令>" --reason "<原因>"`，退出码 0 后锁定当前 `deps` 哈希，后续再改自动失效。
 - **作业队列**：`jobs` 汇总本地合规 runinfo 与远端状态；`wait <作业...> --every 30 --timeout 3600 --missing-limit 3` 后台等待（0=完成、1=失败/缺失、2=超时）。
 - **外部改稿**：`export out/paper.zip [--tag ...]` 与 `import out/revised.zip`，二进制安全三方合并并生成含宏/标注/数字/强弱词的审查清单。
-- **跨仓库桥接**：在 `claims/_links.yaml` 登记 `upstreams`/`downstreams`，`depends_on` 写 `id: study-a:C-012` + 7–40 位十六进制 `commit`（加引号）。上游若受质疑或含暂定假设/残余风险，v2 会自动穿透传播至本仓状态。
+- **跨仓库桥接**：在 `claims/_links.yaml` 登记 `upstreams`/`downstreams`，`depends_on` 写 `id: study-a:C-012` + 7–40 位十六进制 `commit`（加引号）。上游若受质疑或含暂定假设/残余风险，v2 会自动穿透传播至本仓状态。**上游语义前提显式建点**：跨仓消费上游数据时须建显式上游前提节点（如 `D-UP-*`，写清上游数据生成的核心物理假设）并让所有依赖该数据的下游 `C-` 挂 `depends_on`；任何条目被证伪时，`impact` 会自动列出同前提/跨仓兄弟条目供回扫。
 - **运行排错**：统一用 `uv run -p 3.13 tools/claims.py`（不插 `python`；若设了 `UV_PROJECT_ENVIRONMENT` 先清空）；DVC 锁冲突重试 3 次后返回退出码 `2`；大缓存仓可用 `--fast` 加速 `stale`/`index`/`show`/`ls`/`trace`/`hook`。

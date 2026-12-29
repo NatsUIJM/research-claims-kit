@@ -1811,3 +1811,170 @@ def test_v2_1_trace_summary_hotspots_and_incremental_diff(repo):
     assert r_bad_ref.returncode == 1 and "不存在" in r_bad_ref.stderr, r_bad_ref.stderr
 
 
+def test_v2_2_trace_check_figs_hardcoded_and_metric_write(repo):
+    """v2.2: trace --check-figs 穿透 trace_ignore_paths 拦截绘图脚本硬编码数据数组与写指标文件，且放行合法布局常量。"""
+    write(repo / "claims/_config.yaml", "trace_ignore_paths:\n  - \"code/viz/**\"\n")
+    write(repo / "code/viz/make_bad_figs.py", (
+        "import json, os\n\n"
+        "def plot_bad():\n"
+        "    scores = [0.812, 0.845, 0.923]\n"
+        "    os.makedirs('results/fig_bad', exist_ok=True)\n"
+        "    json.dump({'v': scores[0]}, open('results/fig_bad/m.json', 'w'))\n\n"
+        "if __name__ == '__main__':\n"
+        "    plot_bad()\n"
+    ))
+    write(repo / "code/viz/make_clean_figs.py", (
+        "import json, os\n\n"
+        "def plot_clean():\n"
+        "    data = json.load(open('results/exp14/metrics.json'))\n"
+        "    figsize = (6.4, 4.8, 1.25)\n"
+        "    dot_offs = [-0.095, -0.055, 0.085]\n"
+        "    ax_box = inset_axes([0.045, 0.24, 0.415, 0.62])\n"
+        "    os.makedirs('figs', exist_ok=True)\n"
+        "    open('figs/ok.png', 'wb').write(b'PNG')\n"
+        "    return data, figsize, dot_offs, ax_box\n\n"
+        "def inset_axes(box):\n"
+        "    return box\n\n"
+        "if __name__ == '__main__':\n"
+        "    plot_clean()\n"
+    ))
+    sh(DVC + ["stage", "add", "-q", "-n", "s_fig_bad", "-d", "code/viz/make_bad_figs.py",
+              "-M", "results/fig_bad/m.json", "python3 code/viz/make_bad_figs.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_fig_bad"], repo)
+    sh(DVC + ["stage", "add", "-q", "-n", "s_fig_clean", "-d", "code/viz/make_clean_figs.py",
+              "-d", "results/exp14/metrics.json", "-o", "figs/ok.png",
+              "python3 code/viz/make_clean_figs.py"], repo)
+    sh(DVC + ["repro", "-q", "-s", "s_fig_clean"], repo)
+
+    write(repo / "claims/C-091.md",
+          "---\nid: C-091\nstatement: 绘图违规测试\ndepends_on: []\n"
+          "evidence:\n  - stage: s_fig_bad\n    metric: results/fig_bad/m.json:v\n    value: \"0.812\"\n---\n")
+    write(repo / "claims/C-092.md",
+          "---\nid: C-092\nstatement: 绘图合规测试\ndepends_on: []\n"
+          "evidence:\n  - stage: s_fig_clean\n    metric: results/exp14/metrics.json:summary.median_ratio\n    value: \"0.82\"\n---\n")
+
+    r_bad = claims(repo, "trace", "C-091", "--no-stale", "--summary", "--check-figs")
+    assert r_bad.returncode == 1, r_bad.stdout + r_bad.stderr
+    assert "硬编码数据数组 `code/viz/make_bad_figs.py:L4` (scores)" in r_bad.stdout, r_bad.stdout
+    assert "绘图脚本写数据/指标 `code/viz/make_bad_figs.py:L6` 调用 `dump(...)`" in r_bad.stdout, r_bad.stdout
+
+    r_ok = claims(repo, "trace", "C-092", "--no-stale", "--summary", "--check-figs")
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert "✓ 未检出硬编码数据数组或指标写入" in r_ok.stdout, r_ok.stdout
+
+
+def test_v2_2_verify_doc_md_pptx_conflicts_retired_and_stale_rev(repo):
+    """v2.2: verify-doc 支持 .md/.pptx 绑定认证、冲突红牌、已替代旧数拦截、分诊不误杀与 git_rev 滞后门禁。"""
+    import zipfile
+
+    old_rev = sh(["git", "rev-parse", "--short=7", "HEAD"], repo).stdout.strip()
+    # 增加一条已替代旧条目 C-008（旧数值 0.734），触发 claims/ 提交推进 HEAD
+    claim(repo, "C-008", status="superseded", stage="exp14", value="0.734",
+          extra="superseded_by: C-009\n")
+    sh(["git", "add", "claims/C-008.md"], repo)
+    sh(["git", "commit", "-qm", "add superseded C-008"], repo)
+
+    # 1) 合规 Markdown（含精确小数、百分比、互补值与未入账背景数分诊）
+    write(repo / "docs/clean.md", (
+        f"# 汇报\n- git_rev: `{old_rev}`\n\n"
+        "在 case39 上，C-009 的 summary.median_ratio 为 0.82（即 82.0%，降幅 18.0%），参考背景阈值 12.34。\n"
+    ))
+    r_clean = claims(repo, "verify-doc", "docs/clean.md")
+    assert r_clean.returncode == 0, r_clean.stdout + r_clean.stderr
+    assert "⚠ 文档基线滞后" in r_clean.stdout, r_clean.stdout
+    assert "✓ 未检出与台账矛盾或已撤回旧数残留" in r_clean.stdout, r_clean.stdout
+    assert "✓ L4 `0.82` ↔ C-009" in r_clean.stdout and "✓ L4 `82.0%` ↔ C-009" in r_clean.stdout, r_clean.stdout
+    assert "? L4 `12.34`" in r_clean.stdout, r_clean.stdout
+
+    # --fail-on-stale-rev 遇滞后 git_rev 返回退出码 1；--json 返回结构化报告
+    r_stale = claims(repo, "verify-doc", "--fail-on-stale-rev", "--json", "docs/clean.md")
+    assert r_stale.returncode == 1, r_stale.stdout + r_stale.stderr
+    payload = json.loads(r_stale.stdout)
+    assert payload["stale_rev_docs"] == 1 and payload["hard_conflicts"] == 0, payload
+
+    # 2) 合规 .pptx（纯标准库生成最小 slide1.xml）
+    pptx_path = repo / "docs/deck.pptx"
+    pptx_path.parent.mkdir(parents=True, exist_ok=True)
+    slide_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<p:cSld><p:spTree><p:sp><p:txBody><a:p>'
+        '<a:r><a:t>case39 C-009 median_ratio = 0.82</a:t></a:r>'
+        '</a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>'
+    )
+    with zipfile.ZipFile(pptx_path, "w") as zf:
+        zf.writestr("ppt/slides/slide1.xml", slide_xml)
+    r_ppt = claims(repo, "verify-doc", "docs/deck.pptx")
+    assert r_ppt.returncode == 0 and "✓ L1 `0.82` ↔ C-009" in r_ppt.stdout, r_ppt.stdout
+
+    # 3) 显式引用冲突、无编号叶子复合键冲突、以及已替代旧数残留均触发红牌（exit 1）
+    write(repo / "docs/bad_active.md", "case39 上 C-009 的结果为 0.65。\n")
+    r_bad1 = claims(repo, "verify-doc", "docs/bad_active.md")
+    assert r_bad1.returncode == 1 and "L1 `0.65` [与最新台账冲突] → C-009" in r_bad1.stdout, r_bad1.stdout
+
+    write(repo / "docs/bad_key.md", "在 case39 实验 exp14 上测得 median_ratio = 0.65。\n")
+    r_bad2 = claims(repo, "verify-doc", "docs/bad_key.md")
+    assert r_bad2.returncode == 1 and "L1 `0.65` [与最新台账冲突] → C-009" in r_bad2.stdout, r_bad2.stdout
+
+    write(repo / "docs/bad_retired.md", "在 case39 实验 exp14 上，早期结论仍写成 0.734。\n")
+    r_bad3 = claims(repo, "verify-doc", "docs/bad_retired.md")
+    assert r_bad3.returncode == 1 and "L1 `0.734` [疑似残留已撤回/替代旧数] → C-008" in r_bad3.stdout, r_bad3.stdout
+
+
+def test_v2_2_impact_sibling_premise_rescan(repo):
+    """v2.2: impact 对结论或 Q- 质疑自动输出同前提（共用上游 D-）兄弟条目证伪回扫清单，且不修改仓库。"""
+    claim(repo, "C-095", deps=["D-001"])
+    question(repo, "Q-095", targets=["C-009"], status="open")
+    before = digest(repo / "claims")
+
+    r_c = claims(repo, "impact", "C-009")
+    assert r_c.returncode == 0, r_c.stdout + r_c.stderr
+    assert "## 同前提/跨仓关联条目（证伪回扫提示，仅供核对）" in r_c.stdout, r_c.stdout
+    assert "C-095（已支撑）：C-095 的陈述；共依前提 D-001" in r_c.stdout, r_c.stdout
+
+    r_q = claims(repo, "impact", "Q-095")
+    assert r_q.returncode == 0, r_q.stdout + r_q.stderr
+    assert "C-095（已支撑）：C-095 的陈述；共依前提 D-001" in r_q.stdout, r_q.stdout
+    assert digest(repo / "claims") == before
+
+
+def test_v2_2_expected_matrix_contract_in_check(repo):
+    """v2.2: claims/_config.yaml 可选 expected_matrix 在 check 中拦截缺文件、缺键与样本分母缩水。"""
+    write(repo / "claims/_config.yaml", (
+        "expected_matrix:\n"
+        "  - name: core_benchmark\n"
+        "    file: results/matrix/summary.json\n"
+        "    required_keys:\n"
+        "      - grid_a.auroc\n"
+        "      - grid_b.auroc\n"
+        "    min_counts:\n"
+        "      grid_a.n_samples: 100\n"
+    ))
+
+    # 1) 必交文件缺失
+    r1 = claims(repo, "check")
+    assert r1.returncode == 1
+    assert "研究契约 core_benchmark: 必交指标文件 results/matrix/summary.json 不存在" in r1.stdout, r1.stdout
+
+    # 2) 缺失必交键 + 样本缩水
+    write(repo / "results/matrix/summary.json", json.dumps({
+        "grid_a": {"auroc": 0.91, "n_samples": 45},
+        "grid_b": {"auroc": None},
+    }))
+    r2 = claims(repo, "check")
+    assert r2.returncode == 1
+    assert "研究契约 core_benchmark: 必交指标键 results/matrix/summary.json:grid_b.auroc 为空" in r2.stdout, r2.stdout
+    assert "研究契约 core_benchmark: 样本/分母缩水 results/matrix/summary.json:grid_a.n_samples = 45 < 契约下限 100" in r2.stdout, r2.stdout
+
+    # 3) 全部满足时零报错通过
+    write(repo / "results/matrix/summary.json", json.dumps({
+        "grid_a": {"auroc": 0.91, "n_samples": 120},
+        "grid_b": {"auroc": 0.88},
+    }))
+    r3 = claims(repo, "check")
+    assert r3.returncode == 0, r3.stdout + r3.stderr
+    assert "错误 0 个" in r3.stdout, r3.stdout
+
+
+
