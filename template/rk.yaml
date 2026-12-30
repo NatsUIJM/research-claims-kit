@@ -1,0 +1,46 @@
+# research-claims-kit v3 (`rk`) project configuration
+project_scope: ""
+out_of_scope: []
+
+claims_dir: claims
+runs_dir: runs
+paper_dir: paper
+generated_dir: paper/generated
+storage: git_only    # git_only (default for papers, 0 DVC) | blob (large-data base repos)
+
+excluded_paths:
+  - work
+source_paths:
+  - exp
+  - src
+  - code
+  - pipeline
+
+# Optional repeatable single-step recipes (`rk run <step>`)
+steps: {}
+  # exp01:
+  #   cmd: uv run python exp/run_exp01.py --seed 42
+  #   in: [data/input.parquet]
+  #   out: [results/exp01/metrics.json]
+  #   deps: []       # Extra non-Python deps; Python modules are captured automatically via sys.modules
+
+# Optional forward paper metric bindings (`rk bind` -> paper/generated/metrics.tex)
+bindings: {}
+  # mainAcc:
+  #   run: exp01
+  #   metric: results/exp01/metrics.json:methods.proposed.acc
+  #   fmt: ".2f"
+  #   scale: 100.0
+  #   suffix: "%"
+
+# Optional preregistered completeness contract
+expected_matrix: []
+  # - name: main_table
+  #   file: results/exp01/metrics.json
+  #   required_keys: ["methods.proposed", "methods.strong_linear"]
+  #   min_counts: {"n_samples": 100}
+
+# Optional cross-repo links
+links:
+  upstreams: {}
+  downstreams: {}

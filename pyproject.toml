@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "research-claims-kit"
+version = "3.0.0"
+description = "Provenance-first research claims, falsification gates, and paper-binding CLI (rk)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+rk = "rk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rk"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
